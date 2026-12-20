@@ -180,7 +180,21 @@ FORM_PAGE = """
 """
 
 def render_page(template, **kwargs):
-    return render_template_string(template, base=BASE, user=session.get("user"), **kwargs)
+    full_template = BASE.replace(
+        "{% block body %}{% endblock %}",
+        template.replace(
+            "{% extends base %}{% block body %}",
+            ""
+        ).replace(
+            "{% endblock %}",
+            ""
+        )
+    )
+    return render_template_string(
+        full_template,
+        user=session.get("user"),
+        **kwargs
+    )
 
 def current_oauth():
     sid = session.get("sid")
