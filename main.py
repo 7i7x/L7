@@ -138,7 +138,7 @@ app.jinja_loader = DictLoader({
     "base.html": BASE
 })
 HOME = """
-{% extends base %}{% block body %}
+{% extends "base.html" %}{% block body %}
 <h1>L7 Dashboard</h1><p class="muted">لوحة التحكم الخاصة بسيرفراتك</p>
 {% if not user %}<div class="panel"><h2>مرحباً بك في L7</h2><p class="muted">سجل دخولك عبر Discord لإدارة سيرفراتك.</p><a class="btn" href="/login">Login with Discord</a></div>
 {% else %}<div class="panel"><h2>أهلاً {{user.username}}</h2><p class="muted">اختر السيرفر الذي تريد إدارته.</p>
