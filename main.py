@@ -183,14 +183,11 @@ FORM_PAGE = """
 """
 
 def render_page(template, **kwargs):
-    full_template = BASE.replace(
-        "{% block body %}{% endblock %}",
-        template.replace(
-            "{% extends base %}{% block body %}",
-            ""
-        ).replace(
-            "{% endblock %}",
-            ""
+    return render_template_string(
+        template,
+        user=session.get("user"),
+        **kwargs
+    )
         )
     )
     return render_template_string(
