@@ -629,12 +629,15 @@ FORM_PAGE = """
 
 
 def render_page(template, **kwargs):
+    app.jinja_loader = DictLoader({
+        "base.html": BASE
+    })
+
     return render_template_string(
         template,
         user=session.get("user"),
         **kwargs
     )
-
 
 # =========================================================
 # IMAGE UPLOADS
