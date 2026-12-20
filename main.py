@@ -262,7 +262,38 @@ def login():
     params = {"client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI,
         "response_type": "code", "scope": "identify guilds", "state": state}
     return redirect("https://discord.com/oauth2/authorize?" + urlencode(params))
+@app.route("/install")
+def install():
+    permissions = discord.Permissions(
+        view_channel=True,
+        send_messages=True,
+        embed_links=True,
+        read_message_history=True,
+        add_reactions=True,
+        manage_messages=True,
+        manage_channels=True,
+        manage_roles=True,
+        kick_members=True,
+        ban_members=True,
+        moderate_members=True,
+        attach_files=True,
+        use_external_emojis=True
+    ).value
 
+    params = {
+        "client_id": CLIENT_ID,
+        "redirect_uri": REDIRECT_URI,
+        "response_type": "code",
+        "scope": "identify guilds bot applications.commands",
+        "permissions": str(permissions),
+        "state": secrets.token_urlsafe(32)
+    }
+
+    session["oauth_state"] = params["state"]
+
+    return redirect(
+        "https://discord.com/oauth2/authorize?" + urlencode(params)
+    )
 @app.route("/callback")
 def callback():
     if request.args.get("error"):
