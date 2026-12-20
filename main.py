@@ -627,12 +627,17 @@ FORM_PAGE = """
 {% endblock %}
 """
 
-
 def render_page(template, **kwargs):
     app.jinja_loader = DictLoader({
         "base.html": BASE
     })
 
+    app.jinja_env.cache.clear()
+
+    return app.jinja_env.from_string(template).render(
+        user=session.get("user"),
+        **kwargs
+    )
     return render_template_string(
         template,
         user=session.get("user"),
