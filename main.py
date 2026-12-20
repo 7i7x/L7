@@ -14,7 +14,7 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 async def on_ready():
     print(f"Logged in as {bot.user}")
 
-@bot.command(name="help")
+@bot.command(name="l7help")
 async def help_command(ctx):
     await ctx.reply(
         "**L7 Assistant**\n"
