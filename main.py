@@ -187,14 +187,11 @@ def render_page(template, **kwargs):
         template,
         user=session.get("user"),
         **kwargs
-    )
-        )
-    )
+    
     return render_template_string(
         full_template,
         user=session.get("user"),
         **kwargs
-    )
 
 def current_oauth():
     sid = session.get("sid")
