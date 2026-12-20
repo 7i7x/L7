@@ -147,7 +147,7 @@ HOME = """
 """
 
 GUILD = """
-{% extends base %}{% block body %}
+{% extends "base.html" %}{% block body %}
 <h1>{{guild.name}}</h1><p class="muted">إعدادات هذا السيرفر مستقلة عن بقية السيرفرات.</p>
 <div class="layout"><nav class="side">
 <a href="/guild/{{gid}}" class="active">الرئيسية</a>
@@ -170,7 +170,7 @@ GUILD = """
 """
 
 FORM_PAGE = """
-{% extends base %}{% block body %}
+{% extends "base.html" %}{% block body %}
 <h1>{{title}}</h1><p class="muted">{{guild.name}}</p>
 <div class="layout"><nav class="side">
 <a href="/guild/{{gid}}">الرئيسية</a><a href="/guild/{{gid}}/autoreplies">الردود التلقائية</a>
