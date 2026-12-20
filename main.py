@@ -134,7 +134,9 @@ BASE = """
 <div class="wrap">{% with messages=get_flashed_messages() %}{% for m in messages %}<div class="alert">{{m}}</div>{% endfor %}{% endwith %}
 {% block body %}{% endblock %}</div></body></html>
 """
-
+app.jinja_loader = DictLoader({
+    "base.html": BASE
+})
 HOME = """
 {% extends base %}{% block body %}
 <h1>L7 Dashboard</h1><p class="muted">لوحة التحكم الخاصة بسيرفراتك</p>
