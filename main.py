@@ -1,16 +1,18 @@
-
 import os
+import re
+import io
 import json
 import time
-import hmac
 import uuid
+import hmac
+import html
 import sqlite3
+import secrets
 import asyncio
 import threading
-from collections import defaultdict, deque
-from urllib.parse import urlencode
 from pathlib import Path
 from functools import wraps
+from urllib.parse import urlencode
 
 import requests
 import discord
@@ -22,177 +24,47 @@ from flask import (
 )
 from werkzeug.utils import secure_filename
 
+
 # =========================================================
-# L7 CONFIGURATION
+# CONFIGURATION
 # =========================================================
 
 TOKEN = os.getenv("DISCORD_TOKEN", "")
 CLIENT_ID = os.getenv("DISCORD_CLIENT_ID", "")
 CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "")
-DASHBOARD_SECRET = os.getenv("DASHBOARD_SECRET", "")
+DASHBOARD_SECRET = os.getenv("DASHBOARD_SECRET", secrets.token_hex(32))
+
 PUBLIC_URL = os.getenv(
-    "PUBLIC_URL", "https://app-4b63e7c8.fadehost.app"
+    "PUBLIC_URL",
+    "https://app-4b63e7c8.fadehost.app"
 ).rstrip("/")
+
 REDIRECT_URI = os.getenv(
-    "REDIRECT_URI", PUBLIC_URL + "/callback"
+    "REDIRECT_URI",
+    PUBLIC_URL + "/callback"
 )
+
 PORT = int(os.getenv("PORT", "8080"))
 
-DB_FILE = "l7_data.sqlite3"
-UPLOAD_DIR = Path("uploads")
+ALLOWED_GUILDS = {
+    1508918477379862640,
+    1529233096308953311,
+    1579572179824021535,
+    1584193235918786711
+}
+
+BASE_DIR = Path(__file__).resolve().parent
+UPLOAD_DIR = BASE_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 
+DATABASE = BASE_DIR / "l7_database.sqlite3"
+
 MAX_UPLOAD_SIZE = 5 * 1024 * 1024
-ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
 
-if not TOKEN or not CLIENT_ID or not CLIENT_SECRET or not DASHBOARD_SECRET:
-    print("WARNING: Discord environment variables are missing.")
+ALLOWED_EXTENSIONS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp"
+}
 
-# =========================================================
-# DATABASE
-# =========================================================
-
-def db():
-    con = sqlite3.connect(DB_FILE)
-    con.row_factory = sqlite3.Row
-    return con
-
-
-def init_db():
-    con = db()
-    cur = con.cursor()
-
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS settings (
-            guild_id TEXT PRIMARY KEY,
-            data TEXT NOT NULL DEFAULT '{}'
-        )
-    """)
-
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS embeds (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            guild_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            data TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        )
-    """)
-
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS warnings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            guild_id TEXT NOT NULL,
-            user_id TEXT NOT NULL,
-            moderator_id TEXT NOT NULL,
-            reason TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        )
-    """)
-
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS tickets (
-            channel_id TEXT PRIMARY KEY,
-            guild_id TEXT NOT NULL,
-            owner_id TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'open'
-        )
-    """)
-
-    con.commit()
-    con.close()
-
-
-def get_settings(guild_id):
-    con = db()
-    row = con.execute(
-        "SELECT data FROM settings WHERE guild_id=?",
-        (str(guild_id),)
-    ).fetchone()
-    con.close()
-
-    defaults = {
-        "welcome_enabled": False,
-        "welcome_channel": "",
-        "welcome_message": "Welcome {user} to {server}!",
-        "welcome_image": "",
-        "leave_enabled": False,
-        "leave_channel": "",
-        "leave_message": "{user} left the server.",
-        "autorole": "",
-        "log_channel": "",
-        "anti_spam": False,
-        "anti_raid": False,
-        "anti_nuke": False,
-        "automod": False,
-        "blocked_words": [],
-        "block_links": False,
-        "lockdown": False,
-        "verification_role": "",
-        "verification_channel": "",
-        "ticket_channel": "",
-        "support_role": ""
-    }
-
-    if row:
-        try:
-            defaults.update(json.loads(row["data"]))
-        except Exception:
-            pass
-
-    return defaults
-
-
-def save_settings(guild_id, data):
-    con = db()
-    con.execute("""
-        INSERT INTO settings(guild_id, data)
-        VALUES(?, ?)
-        ON CONFLICT(guild_id)
-        DO UPDATE SET data=excluded.data
-    """, (str(guild_id), json.dumps(data)))
-    con.commit()
-    con.close()
-
-
-def save_embed(guild_id, name, data, embed_id=None):
-    con = db()
-
-    if embed_id:
-        con.execute("""
-            UPDATE embeds SET name=?, data=?
-            WHERE id=? AND guild_id=?
-        """, (name, json.dumps(data), embed_id, str(guild_id)))
-    else:
-        con.execute("""
-            INSERT INTO embeds(guild_id, name, data, created_at)
-            VALUES(?, ?, ?, ?)
-        """, (str(guild_id), name, json.dumps(data), int(time.time())))
-
-    con.commit()
-    con.close()
-
-
-def get_embeds(guild_id):
-    con = db()
-    rows = con.execute(
-        "SELECT * FROM embeds WHERE guild_id=? ORDER BY id DESC",
-        (str(guild_id),)
-    ).fetchall()
-    con.close()
-    return rows
-
-
-def get_embed(guild_id, embed_id):
-    con = db()
-    row = con.execute("""
-        SELECT * FROM embeds WHERE id=? AND guild_id=?
-    """, (embed_id, str(guild_id))).fetchone()
-    con.close()
-    return row
-
-
-init_db()
 
 # =========================================================
 # FLASK
@@ -200,26 +72,152 @@ init_db()
 
 app = Flask(__name__)
 app.secret_key = DASHBOARD_SECRET
+
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SECURE"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.permanent_session_lifetime = 60 * 60 * 24 * 7
+app.config["PERMANENT_SESSION_LIFETIME"] = 86400
 
+
+# =========================================================
+# DATABASE
+# =========================================================
+
+def db():
+    connection = sqlite3.connect(DATABASE, timeout=20)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def init_db():
+    with db() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS settings (
+            guild_id TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT,
+            PRIMARY KEY (guild_id, key)
+        );
+
+        CREATE TABLE IF NOT EXISTS embeds (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            data TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS warnings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            moderator_id TEXT NOT NULL,
+            reason TEXT,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS tickets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            status TEXT DEFAULT 'open',
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ticket_panels (
+            guild_id TEXT PRIMARY KEY,
+            channel_id TEXT,
+            message_id TEXT
+        );
+        """)
+
+
+init_db()
+
+
+def get_setting(guild_id, key, default=None):
+    with db() as con:
+        row = con.execute(
+            "SELECT value FROM settings WHERE guild_id=? AND key=?",
+            (str(guild_id), key)
+        ).fetchone()
+
+    if not row:
+        return default
+
+    try:
+        return json.loads(row["value"])
+    except Exception:
+        return row["value"]
+
+
+def set_setting(guild_id, key, value):
+    encoded = json.dumps(value, ensure_ascii=False)
+
+    with db() as con:
+        con.execute("""
+            INSERT INTO settings(guild_id,key,value)
+            VALUES(?,?,?)
+            ON CONFLICT(guild_id,key)
+            DO UPDATE SET value=excluded.value
+        """, (str(guild_id), key, encoded))
+
+
+# =========================================================
+# SECURITY
+# =========================================================
 
 def csrf_token():
     if "csrf" not in session:
-        session["csrf"] = uuid.uuid4().hex
+        session["csrf"] = secrets.token_urlsafe(32)
+
     return session["csrf"]
 
 
 def check_csrf():
-    supplied = request.form.get("csrf", "")
-    expected = session.get("csrf", "")
-    if not supplied or not expected or not hmac.compare_digest(
-        supplied, expected
+    sent = request.form.get("csrf", "")
+
+    if not sent or not hmac.compare_digest(
+        sent,
+        session.get("csrf", "")
     ):
-        abort(400, "Invalid form token. Refresh the page.")
+        abort(400, "Invalid request token")
+
+
+def safe_int(value, default=0):
+    try:
+        return int(value)
+    except Exception:
+        return default
+
+
+def allowed_file(filename):
+    suffix = Path(filename).suffix.lower()
+    return suffix in ALLOWED_EXTENSIONS
+
+
+def save_upload(file):
+    if not file or not file.filename:
+        return None
+
+    original = secure_filename(file.filename)
+
+    if not original or not allowed_file(original):
+        raise ValueError("نوع الصورة غير مدعوم")
+
+    extension = Path(original).suffix.lower()
+    filename = uuid.uuid4().hex + extension
+
+    destination = UPLOAD_DIR / filename
+    file.save(destination)
+
+    if destination.stat().st_size > MAX_UPLOAD_SIZE:
+        destination.unlink(missing_ok=True)
+        raise ValueError("حجم الصورة أكبر من الحد المسموح")
+
+    return "/uploads/" + filename
 
 
 def login_required(func):
@@ -227,130 +225,125 @@ def login_required(func):
     def wrapper(*args, **kwargs):
         if not session.get("user"):
             return redirect(url_for("login"))
+
         return func(*args, **kwargs)
+
     return wrapper
 
 
-def discord_headers(token=None):
-    return {
-        "Authorization": "Bearer " + (token or session.get("access_token", ""))
-    }
+def current_user():
+    return session.get("user", {})
 
 
-def get_user_guilds():
-    response = requests.get(
-        "https://discord.com/api/users/@me/guilds",
-        headers=discord_headers(),
-        timeout=15
-    )
-    if response.status_code != 200:
-        return []
-    return response.json()
-
-
-def can_manage_guild(guild):
-    permissions = int(guild.get("permissions", 0))
-    return (
-        guild.get("owner", False)
-        or bool(permissions & 0x8)
-        or bool(permissions & 0x20)
+def current_guild_id():
+    guild_id = safe_int(
+        session.get("guild_id"),
+        0
     )
 
-
-def require_guild(guild_id):
-    guilds = get_user_guilds()
-    selected = next(
-        (g for g in guilds if str(g["id"]) == str(guild_id)),
-        None
-    )
-
-    if not selected or not can_manage_guild(selected):
+    if guild_id not in ALLOWED_GUILDS:
         abort(403)
 
-    if bot.get_guild(int(guild_id)) is None:
-        flash("البوت غير موجود في هذا السيرفر. استخدم Add App أولاً.")
-
-    return selected
+    return guild_id
 
 
-def page(title, body, **kwargs):
-    return render_template_string("""
-    <!doctype html>
-    <html lang="ar" dir="rtl">
-    <head>
-      <meta charset="utf-8">
-      <meta name="viewport" content="width=device-width,initial-scale=1">
-      <title>{{ title }} | L7</title>
-      <style>
-        *{box-sizing:border-box}
-        body{margin:0;background:#080d1b;color:#f2f4fa;
-             font-family:Arial,sans-serif}
-        header{background:#101a30;padding:18px 24px;
-               border-bottom:1px solid #263653}
-        header strong{color:#d8b45a;font-size:24px}
-        main{max-width:1100px;margin:25px auto;padding:15px}
-        .card{background:#111d33;border:1px solid #263653;
-              border-radius:14px;padding:20px;margin-bottom:18px}
-        h1,h2{color:#e5c36a}
-        a{color:#e5c36a;text-decoration:none}
-        input,textarea,select{width:100%;padding:12px;margin:7px 0 14px;
-          border-radius:8px;border:1px solid #354563;
-          background:#091426;color:white}
-        textarea{min-height:110px}
-        button,.btn{display:inline-block;padding:11px 17px;
-          background:#b9923e;color:#101522;border:0;border-radius:8px;
-          cursor:pointer;font-weight:bold;margin:4px}
-        .secondary{background:#253550;color:white}
-        .danger{background:#a43d48;color:white}
-        .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
-        .muted{color:#aab5c9;font-size:13px}
-        .nav{display:flex;gap:13px;flex-wrap:wrap;margin-top:12px}
-        .nav a{background:#1a2943;padding:9px 12px;border-radius:8px}
-        label{display:block;color:#cbd4e4}
-        img.preview{max-width:100%;max-height:220px;object-fit:contain}
-        .flash{background:#3a3040;padding:12px;border-radius:8px;margin:8px 0}
-      </style>
-    </head>
-    <body>
-      <header>
-        <strong>L7</strong>
-        <span class="muted"> Dashboard</span>
-        <nav class="nav">
-          <a href="/">الرئيسية</a>
-          <a href="/logout">تسجيل الخروج</a>
-        </nav>
-      </header>
-      <main>
-        {% for msg in get_flashed_messages() %}
-          <div class="flash">{{msg}}</div>
-        {% endfor %}
-        <h1>{{title}}</h1>
-        {{body|safe}}
-      </main>
-    </body>
-    </html>
-    """, title=title, body=body, **kwargs)
+def guild_access_required(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        current_guild_id()
+        return func(*args, **kwargs)
+
+    return wrapper
 
 
 # =========================================================
 # DISCORD OAUTH
 # =========================================================
 
+OAUTH_URL = "https://discord.com/oauth2/authorize"
+TOKEN_URL = "https://discord.com/api/oauth2/token"
+API_URL = "https://discord.com/api/v10"
+
+
+def oauth_headers():
+    token = session.get("access_token")
+
+    if not token:
+        return {}
+
+    return {
+        "Authorization": "Bearer " + token
+    }
+
+
+def refresh_oauth_token():
+    refresh_token = session.get("refresh_token")
+
+    if not refresh_token:
+        return False
+
+    try:
+        response = requests.post(
+            TOKEN_URL,
+            data={
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token
+            },
+            timeout=15
+        )
+
+        if response.status_code != 200:
+            return False
+
+        data = response.json()
+
+        session["access_token"] = data["access_token"]
+        session["refresh_token"] = data.get(
+            "refresh_token",
+            refresh_token
+        )
+
+        return True
+
+    except Exception:
+        return False
+
+
+def discord_get(endpoint):
+    response = requests.get(
+        API_URL + endpoint,
+        headers=oauth_headers(),
+        timeout=15
+    )
+
+    if response.status_code == 401:
+        if refresh_oauth_token():
+            response = requests.get(
+                API_URL + endpoint,
+                headers=oauth_headers(),
+                timeout=15
+            )
+
+    return response
+
+
 @app.route("/login")
 def login():
-    state = uuid.uuid4().hex
+    state = secrets.token_urlsafe(24)
     session["oauth_state"] = state
 
     params = {
         "client_id": CLIENT_ID,
         "redirect_uri": REDIRECT_URI,
         "response_type": "code",
-        "scope": "identify guilds",
-        "state": state
+        "scope": "identify guilds"
     }
 
     return redirect(
-        "https://discord.com/oauth2/authorize?" + urlencode(params)
+        OAUTH_URL + "?" + urlencode(params) +
+        "&state=" + state
     )
 
 
@@ -359,953 +352,1997 @@ def callback():
     code = request.args.get("code")
     state = request.args.get("state")
 
-    if not code or not state or not hmac.compare_digest(
-        state, session.get("oauth_state", "")
+    if not code:
+        flash("تعذر تسجيل الدخول")
+        return redirect(url_for("login"))
+
+    expected_state = session.pop("oauth_state", None)
+
+    if not expected_state or not hmac.compare_digest(
+        expected_state,
+        state or ""
     ):
         abort(400, "Invalid OAuth state")
 
-    response = requests.post(
-        "https://discord.com/api/oauth2/token",
-        data={
-            "client_id": CLIENT_ID,
-            "client_secret": CLIENT_SECRET,
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": REDIRECT_URI
-        },
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=15
-    )
+    try:
+        response = requests.post(
+            TOKEN_URL,
+            data={
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": REDIRECT_URI
+            },
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded"
+            },
+            timeout=15
+        )
 
-    if response.status_code != 200:
-        abort(400, "Discord login failed")
+        if response.status_code != 200:
+            flash("فشل تسجيل الدخول إلى Discord")
+            return redirect(url_for("login"))
 
-    token_data = response.json()
-    session["access_token"] = token_data["access_token"]
+        data = response.json()
 
-    user_response = requests.get(
-        "https://discord.com/api/users/@me",
-        headers=discord_headers(),
-        timeout=15
-    )
+        session["access_token"] = data["access_token"]
+        session["refresh_token"] = data.get("refresh_token")
 
-    if user_response.status_code != 200:
-        abort(400, "Could not get Discord user")
+        user_response = discord_get("/users/@me")
 
-    session["user"] = user_response.json()
-    session.permanent = True
-    session.pop("oauth_state", None)
+        if user_response.status_code != 200:
+            flash("تعذر قراءة حساب Discord")
+            return redirect(url_for("login"))
 
-    return redirect("/")
+        session["user"] = user_response.json()
+        session.permanent = True
+
+        return redirect(url_for("home"))
+
+    except Exception:
+        flash("حدث خطأ أثناء تسجيل الدخول")
+        return redirect(url_for("login"))
 
 
 @app.route("/logout")
 def logout():
     session.clear()
-    return redirect("/")
+    return redirect(url_for("home"))
 
 
-@app.route("/install")
-@login_required
-def install():
-    permissions = discord.Permissions(
-        view_channel=True,
-        send_messages=True,
-        embed_links=True,
-        read_message_history=True,
-        add_reactions=True,
-        manage_messages=True,
-        manage_channels=True,
-        manage_roles=True,
-        kick_members=True,
-        ban_members=True,
-        moderate_members=True,
-        attach_files=True,
-        view_audit_log=True
-    )
+def get_user_guilds():
+    response = discord_get("/users/@me/guilds")
 
-    params = {
-        "client_id": CLIENT_ID,
-        "scope": "bot applications.commands",
-        "permissions": str(permissions.value)
-    }
+    if response.status_code != 200:
+        return None
 
-    return redirect(
-        "https://discord.com/oauth2/authorize?" + urlencode(params)
-    )
+    try:
+        return response.json()
+    except Exception:
+        return None
 
 
 # =========================================================
-# BOT
+# DISCORD BOT
 # =========================================================
 
 intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
 intents.guilds = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
-bot.loop_ready = False
-
-spam_cache = defaultdict(lambda: deque(maxlen=8))
-raid_cache = defaultdict(lambda: deque(maxlen=30))
-last_alert = {}
+intents.messages = True
 
 
-def schedule(coro):
-    if bot.loop.is_running():
-        asyncio.run_coroutine_threadsafe(coro, bot.loop)
-    else:
-        coro.close()
+class L7Bot(commands.Bot):
+    async def setup_hook(self):
+        self.add_view(TicketPanel())
+        self.add_view(TicketCloseView())
+        self.add_view(VerifyView())
+
+        try:
+            await self.tree.sync()
+            print("Slash commands synced")
+        except Exception as error:
+            print("Command sync error:", error)
 
 
-async def send_log(guild, message):
-    settings = get_settings(guild.id)
-    channel_id = settings.get("log_channel")
+bot = L7Bot(
+    command_prefix="!",
+    intents=intents
+)
+
+bot_ready = threading.Event()
+bot_loop = None
+
+
+@bot.event
+async def on_ready():
+    global bot_loop
+
+    bot_loop = asyncio.get_running_loop()
+    bot_ready.set()
+
+    print(f"L7 connected as {bot.user}")
+
+
+def run_bot():
+    if not TOKEN:
+        print("DISCORD_TOKEN is missing")
+        return
+
+    bot.run(TOKEN)
+
+
+threading.Thread(
+    target=run_bot,
+    daemon=True
+).start()
+
+
+def run_discord(coroutine, timeout=25):
+    if not bot_ready.is_set() or not bot_loop:
+        raise RuntimeError("البوت غير متصل حاليا")
+
+    future = asyncio.run_coroutine_threadsafe(
+        coroutine,
+        bot_loop
+    )
+
+    return future.result(timeout=timeout)
+
+
+# =========================================================
+# HTML BASE / RESPONSIVE DASHBOARD
+# =========================================================
+
+BASE = r"""
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ title }} - L7</title>
+
+<style>
+:root {
+    --bg:#090d18;
+    --panel:#111827;
+    --panel2:#172235;
+    --gold:#d5b46a;
+    --gold2:#f0d99c;
+    --text:#f5f1e8;
+    --muted:#9ba8ba;
+    --border:rgba(255,255,255,.08);
+    --danger:#e15e69;
+    --success:#48b68b;
+}
+
+* {
+    box-sizing:border-box;
+}
+
+body {
+    margin:0;
+    background:var(--bg);
+    color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+}
+
+button,input,textarea,select {
+    font:inherit;
+}
+
+a {
+    color:inherit;
+    text-decoration:none;
+}
+
+.topbar {
+    height:68px;
+    padding:0 18px;
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    background:#0e1524;
+    border-bottom:1px solid var(--border);
+    position:sticky;
+    top:0;
+    z-index:30;
+}
+
+.brand {
+    display:flex;
+    align-items:center;
+    gap:12px;
+    font-size:21px;
+    font-weight:900;
+    letter-spacing:2px;
+    color:var(--gold);
+}
+
+.menu-btn {
+    width:44px;
+    height:44px;
+    border:1px solid var(--border);
+    border-radius:13px;
+    background:var(--panel2);
+    color:white;
+    font-size:24px;
+    cursor:pointer;
+}
+
+.layout {
+    display:flex;
+    min-height:calc(100vh - 68px);
+}
+
+.sidebar {
+    width:255px;
+    background:#0d1422;
+    border-left:1px solid var(--border);
+    padding:20px 14px;
+    flex-shrink:0;
+}
+
+.sidebar-title {
+    color:var(--muted);
+    font-size:12px;
+    margin:14px 10px;
+}
+
+.nav-link {
+    display:flex;
+    align-items:center;
+    gap:12px;
+    padding:13px 14px;
+    margin:5px 0;
+    border-radius:12px;
+    color:#cbd5e1;
+    font-size:14px;
+}
+
+.nav-link:hover,.nav-link.active {
+    background:rgba(213,180,106,.13);
+    color:var(--gold2);
+}
+
+.main {
+    flex:1;
+    min-width:0;
+    padding:28px;
+}
+
+.page-title {
+    font-size:25px;
+    margin:0 0 8px;
+}
+
+.subtitle {
+    color:var(--muted);
+    margin-bottom:25px;
+    font-size:14px;
+}
+
+.grid {
+    display:grid;
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:16px;
+}
+
+.card {
+    background:var(--panel);
+    border:1px solid var(--border);
+    border-radius:17px;
+    padding:20px;
+    min-width:0;
+}
+
+.card h3 {
+    margin:0 0 12px;
+    font-size:17px;
+}
+
+.stat {
+    font-size:28px;
+    color:var(--gold);
+    font-weight:800;
+}
+
+label {
+    display:block;
+    color:#d8dfeb;
+    font-size:13px;
+    margin:15px 0 8px;
+}
+
+input,textarea,select {
+    width:100%;
+    background:#0b1321;
+    color:white;
+    border:1px solid #29374d;
+    border-radius:11px;
+    padding:13px;
+    outline:none;
+    min-width:0;
+}
+
+textarea {
+    min-height:115px;
+    resize:vertical;
+}
+
+input:focus,textarea:focus,select:focus {
+    border-color:var(--gold);
+}
+
+.btn {
+    display:inline-flex;
+    justify-content:center;
+    align-items:center;
+    gap:7px;
+    border:0;
+    border-radius:11px;
+    padding:12px 17px;
+    background:var(--gold);
+    color:#16120a;
+    font-weight:800;
+    cursor:pointer;
+    margin-top:12px;
+}
+
+.btn.secondary {
+    background:#26344a;
+    color:white;
+}
+
+.btn.danger {
+    background:#512630;
+    color:#ffdce0;
+}
+
+.btn.success {
+    background:#174735;
+    color:#d4ffeb;
+}
+
+.btn.full {
+    width:100%;
+}
+
+.row {
+    display:flex;
+    gap:12px;
+    align-items:center;
+    flex-wrap:wrap;
+}
+
+.row > * {
+    flex:1;
+}
+
+.notice {
+    padding:13px 15px;
+    border-radius:12px;
+    background:#1b2b40;
+    color:#e5edf8;
+    margin-bottom:15px;
+}
+
+.notice.error {
+    background:#42232c;
+}
+
+.notice.success {
+    background:#173b31;
+}
+
+.item {
+    padding:15px;
+    background:#101b2c;
+    border:1px solid var(--border);
+    border-radius:13px;
+    margin:10px 0;
+}
+
+.muted {
+    color:var(--muted);
+    font-size:13px;
+}
+
+.preview {
+    background:#101722;
+    border-right:4px solid var(--gold);
+    padding:16px;
+    border-radius:9px;
+    margin-top:15px;
+    white-space:pre-wrap;
+    overflow-wrap:anywhere;
+}
+
+.overlay {
+    display:none;
+    position:fixed;
+    inset:0;
+    background:rgba(0,0,0,.65);
+    z-index:39;
+}
+
+.overlay.show {
+    display:block;
+}
+
+@media(max-width:800px) {
+    .sidebar {
+        position:fixed;
+        top:68px;
+        right:0;
+        bottom:0;
+        width:min(285px,85vw);
+        z-index:40;
+        transform:translateX(110%);
+        transition:.25s ease;
+        overflow-y:auto;
+    }
+
+    .sidebar.open {
+        transform:translateX(0);
+    }
+
+    .main {
+        padding:19px 14px;
+    }
+
+    .grid {
+        grid-template-columns:1fr;
+    }
+
+    .page-title {
+        font-size:22px;
+    }
+
+    .row {
+        flex-direction:column;
+        align-items:stretch;
+    }
+
+    .row > * {
+        width:100%;
+    }
+
+    .card {
+        padding:16px;
+    }
+
+    .btn {
+        min-height:45px;
+    }
+}
+</style>
+</head>
+
+<body>
+
+<header class="topbar">
+    <button class="menu-btn" onclick="toggleMenu()">☰</button>
+    <div class="brand">L7 <span style="font-size:11px;color:#aab4c3">DASHBOARD</span></div>
+    <div style="font-size:12px;color:#aab4c3">{{ username }}</div>
+</header>
+
+<div class="overlay" id="overlay" onclick="toggleMenu()"></div>
+
+<div class="layout">
+
+<aside class="sidebar" id="sidebar">
+
+<div class="sidebar-title">الرئيسية</div>
+
+<a class="nav-link" href="{{ url_for('home') }}">⌂ نظرة عامة</a>
+
+<div class="sidebar-title">إدارة السيرفر</div>
+
+<a class="nav-link" href="{{ url_for('guild_page') }}">⚙ الإعدادات</a>
+<a class="nav-link" href="{{ url_for('protection_page') }}">🛡 الحماية</a>
+<a class="nav-link" href="{{ url_for('moderation_page') }}">🔨 الإشراف</a>
+<a class="nav-link" href="{{ url_for('logs_page') }}">📋 السجلات</a>
+<a class="nav-link" href="{{ url_for('autorole_page') }}">🎭 الرتب التلقائية</a>
+<a class="nav-link" href="{{ url_for('welcome_page') }}">👋 الترحيب والمغادرة</a>
+<a class="nav-link" href="{{ url_for('verification_page') }}">✅ التحقق</a>
+<a class="nav-link" href="{{ url_for('lockdown_page') }}">🔒 القفل العام</a>
+
+<div class="sidebar-title">الأنظمة</div>
+
+<a class="nav-link" href="{{ url_for('embeds_page') }}">🧩 منشئ الإيمبدات</a>
+<a class="nav-link" href="{{ url_for('autoreplies_page') }}">💬 الردود التلقائية</a>
+<a class="nav-link" href="{{ url_for('tickets_page') }}">🎫 التذاكر</a>
+
+<div class="sidebar-title">الحساب</div>
+<a class="nav-link" href="{{ url_for('logout') }}">↪ تسجيل الخروج</a>
+
+</aside>
+
+<main class="main">
+
+{% with messages = get_flashed_messages(with_categories=true) %}
+{% for category, message in messages %}
+<div class="notice {{ category }}">{{ message }}</div>
+{% endfor %}
+{% endwith %}
+
+{{ content|safe }}
+
+</main>
+</div>
+
+<script>
+function toggleMenu() {
+    document.getElementById("sidebar").classList.toggle("open");
+    document.getElementById("overlay").classList.toggle("show");
+}
+
+document.querySelectorAll(".nav-link").forEach(function(link) {
+    link.addEventListener("click", function() {
+        document.getElementById("sidebar").classList.remove("open");
+        document.getElementById("overlay").classList.remove("show");
+    });
+});
+</script>
+
+</body>
+</html>
+"""
+
+
+def render_page(title, content, **kwargs):
+    return render_template_string(
+        BASE,
+        title=title,
+        content=content,
+        username=html.escape(
+            current_user().get("username", "User")
+        ),
+        **kwargs
+    )
+
+
+def page_content(title, subtitle="", body=""):
+    return f"""
+    <h1 class="page-title">{html.escape(title)}</h1>
+    <div class="subtitle">{html.escape(subtitle)}</div>
+    {body}
+    """
+
+
+# =========================================================
+# HOME
+# =========================================================
+
+@app.route("/")
+def home():
+    if not session.get("user"):
+        content = """
+        <div style="max-width:650px;margin:10vh auto;text-align:center">
+            <div style="font-size:65px;color:#d5b46a;font-weight:900">L7</div>
+            <h1>لوحة تحكم L7</h1>
+            <p class="muted">تحكم بأنظمة سيرفرك من مكان واحد</p>
+            <a class="btn" href="/login">الدخول باستخدام Discord</a>
+        </div>
+        """
+
+        return render_page("الرئيسية", content)
+
+    guilds = get_user_guilds()
+
+    if guilds is None:
+        session.pop("access_token", None)
+        session.pop("refresh_token", None)
+        session.pop("user", None)
+        flash("انتهت جلسة Discord، سجل الدخول مرة ثانية", "error")
+        return redirect(url_for("login"))
+
+    available = []
+
+    for guild in guilds:
+        gid = safe_int(guild.get("id"))
+
+        if gid not in ALLOWED_GUILDS:
+            continue
+
+        permissions = safe_int(guild.get("permissions"))
+
+        if permissions & 0x20:
+            available.append(guild)
+
+    cards = ""
+
+    for guild in available:
+        name = html.escape(guild.get("name", "Server"))
+        icon = guild.get("icon")
+
+        if icon:
+            icon_url = (
+                f"https://cdn.discordapp.com/icons/"
+                f"{guild['id']}/{icon}.png?size=128"
+            )
+            image = (
+                f'<img src="{html.escape(icon_url)}" '
+                f'style="width:48px;height:48px;border-radius:14px">'
+            )
+        else:
+            image = '<div class="stat">◈</div>'
+
+        cards += f"""
+        <a href="/select-guild/{gid}" class="card">
+            <div class="row">
+                {image}
+                <div>
+                    <h3>{name}</h3>
+                    <div class="muted">فتح لوحة التحكم</div>
+                </div>
+            </div>
+        </a>
+        """
+
+    if not cards:
+        cards = """
+        <div class="card">
+            <h3>لا توجد سيرفرات متاحة</h3>
+            <p class="muted">تأكد أنك عضو في أحد السيرفرات المسموحة
+            ولديك صلاحية إدارة السيرفر.</p>
+        </div>
+        """
+
+    body = page_content(
+        "اختر السيرفر",
+        "حدد السيرفر الذي تريد إدارة إعداداته",
+        f'<div class="grid">{cards}</div>'
+    )
+
+    return render_page("السيرفرات", body)
+
+
+@app.route("/select-guild/<int:guild_id>")
+@login_required
+def select_guild(guild_id):
+    if guild_id not in ALLOWED_GUILDS:
+        abort(403)
+
+    guilds = get_user_guilds()
+
+    if guilds is None:
+        return redirect(url_for("login"))
+
+    found = False
+
+    for guild in guilds:
+        if safe_int(guild.get("id")) == guild_id:
+            permissions = safe_int(guild.get("permissions"))
+
+            if permissions & 0x20:
+                found = True
+                break
+
+    if not found:
+        abort(403)
+
+    session["guild_id"] = guild_id
+
+    return redirect(url_for("guild_page"))
+
+
+# =========================================================
+# GUILD DASHBOARD
+# =========================================================
+
+@app.route("/guild")
+@login_required
+@guild_access_required
+def guild_page():
+    gid = current_guild_id()
+    guild = bot.get_guild(gid) if bot_ready.is_set() else None
+
+    member_count = guild.member_count if guild else "—"
+    channel_count = len(guild.channels) if guild else "—"
+    role_count = len(guild.roles) if guild else "—"
+
+    body = page_content(
+        "نظرة عامة",
+        "ملخص إعدادات السيرفر",
+        f"""
+        <div class="grid">
+            <div class="card">
+                <div class="muted">الأعضاء</div>
+                <div class="stat">{member_count}</div>
+            </div>
+            <div class="card">
+                <div class="muted">الرومات</div>
+                <div class="stat">{channel_count}</div>
+            </div>
+            <div class="card">
+                <div class="muted">الرتب</div>
+                <div class="stat">{role_count}</div>
+            </div>
+            <div class="card">
+                <div class="muted">حالة البوت</div>
+                <div class="stat" style="font-size:20px">
+                    {"متصل" if bot_ready.is_set() else "غير متصل"}
+                </div>
+            </div>
+        </div>
+        """
+    )
+
+    return render_page("نظرة عامة", body)
+
+
+# =========================================================
+# DISCORD SELECT OPTIONS
+# =========================================================
+
+def channel_choices(guild, selected=None):
+    output = '<option value="">اختر الروم</option>'
+
+    if not guild:
+        return output
+
+    for channel in guild.text_channels:
+        name = html.escape(channel.name)
+        is_selected = (
+            "selected" if selected == channel.id else ""
+        )
+
+        output += (
+            f'<option value="{channel.id}" {is_selected}>'
+            f'#{name}</option>'
+        )
+
+    return output
+
+
+def role_choices(guild, selected=None):
+    output = '<option value="">اختر الرتبة</option>'
+
+    if not guild:
+        return output
+
+    for role in guild.roles:
+        if role.is_default:
+            continue
+
+        name = html.escape(role.name)
+        is_selected = (
+            "selected" if selected == role.id else ""
+        )
+
+        output += (
+            f'<option value="{role.id}" {is_selected}>'
+            f'{name}</option>'
+        )
+
+    return output
+
+
+def get_selected_guild():
+    if not bot_ready.is_set():
+        return None
+
+    return bot.get_guild(current_guild_id())
+
+
+# =========================================================
+# GENERAL SETTINGS
+# =========================================================
+
+@app.route("/settings", methods=["GET", "POST"])
+@login_required
+@guild_access_required
+def guild_page_settings():
+    gid = current_guild_id()
+
+    if request.method == "POST":
+        check_csrf()
+
+        set_setting(
+            gid,
+            "prefix",
+            request.form.get("prefix", "!")[:5]
+        )
+
+        flash("تم حفظ الإعدادات", "success")
+
+    prefix = get_setting(gid, "prefix", "!")
+
+    body = page_content(
+        "إعدادات السيرفر",
+        "الإعدادات العامة",
+        f"""
+        <div class="card">
+            <form method="POST">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <label>بادئة الأوامر</label>
+                <input name="prefix" maxlength="5"
+                    value="{html.escape(str(prefix))}">
+                <button class="btn">حفظ الإعدادات</button>
+            </form>
+        </div>
+        """
+    )
+
+    return render_page("الإعدادات", body)
+
+
+# =========================================================
+# PROTECTION
+# =========================================================
+
+@app.route("/protection", methods=["GET", "POST"])
+@login_required
+@guild_access_required
+def protection_page():
+    gid = current_guild_id()
+
+    defaults = {
+        "anti_spam": False,
+        "anti_links": False,
+        "anti_mass_mentions": False,
+        "anti_raid": False,
+        "anti_nuke_alerts": False,
+        "blocked_words": []
+    }
+
+    settings = {
+        key: get_setting(gid, key, value)
+        for key, value in defaults.items()
+    }
+
+    if request.method == "POST":
+        check_csrf()
+
+        for key in defaults:
+            if key == "blocked_words":
+                words = request.form.get(
+                    "blocked_words", ""
+                )
+
+                set_setting(
+                    gid,
+                    key,
+                    [
+                        word.strip()
+                        for word in words.splitlines()
+                        if word.strip()
+                    ]
+                )
+            else:
+                set_setting(
+                    gid,
+                    key,
+                    request.form.get(key) == "on"
+                )
+
+        flash("تم حفظ إعدادات الحماية", "success")
+        return redirect(url_for("protection_page"))
+
+    def checked(key):
+        return "checked" if settings[key] else ""
+
+    words = "\n".join(settings["blocked_words"])
+
+    body = page_content(
+        "الحماية",
+        "إعدادات الحماية ومراقبة الرسائل",
+        f"""
+        <div class="card">
+        <form method="POST">
+            <input type="hidden" name="csrf" value="{csrf_token()}">
+
+            <label><input type="checkbox" name="anti_spam"
+            style="width:auto" {checked("anti_spam")}> مكافحة السبام</label>
+
+            <label><input type="checkbox" name="anti_links"
+            style="width:auto" {checked("anti_links")}> منع الروابط</label>
+
+            <label><input type="checkbox" name="anti_mass_mentions"
+            style="width:auto" {checked("anti_mass_mentions")}>
+            منع المنشن الجماعي</label>
+
+            <label><input type="checkbox" name="anti_raid"
+            style="width:auto" {checked("anti_raid")}> تنبيه دخول جماعي</label>
+
+            <label><input type="checkbox" name="anti_nuke_alerts"
+            style="width:auto" {checked("anti_nuke_alerts")}>
+            تنبيهات حذف الرومات والرتب</label>
+
+            <label>الكلمات المحظورة - كل كلمة في سطر</label>
+            <textarea name="blocked_words">{html.escape(words)}</textarea>
+
+            <button class="btn">حفظ الحماية</button>
+        </form>
+        </div>
+        """
+    )
+
+    return render_page("الحماية", body)
+
+
+# =========================================================
+# MODERATION
+# =========================================================
+
+@app.route("/moderation")
+@login_required
+@guild_access_required
+def moderation_page():
+    gid = current_guild_id()
+
+    with db() as con:
+        warnings = con.execute(
+            "SELECT * FROM warnings WHERE guild_id=? "
+            "ORDER BY id DESC LIMIT 20",
+            (str(gid),)
+        ).fetchall()
+
+    items = ""
+
+    for warning in warnings:
+        items += f"""
+        <div class="item">
+            <b>المستخدم:</b> {html.escape(warning["user_id"])}
+            <br>
+            <b>السبب:</b> {html.escape(warning["reason"] or "بدون سبب")}
+        </div>
+        """
+
+    if not items:
+        items = '<div class="muted">لا توجد تحذيرات حاليا</div>'
+
+    body = page_content(
+        "الإشراف",
+        "سجل التحذيرات الأخيرة",
+        f'<div class="card">{items}</div>'
+    )
+
+    return render_page("الإشراف", body)
+
+
+# =========================================================
+# LOGS
+# =========================================================
+
+@app.route("/logs", methods=["GET", "POST"])
+@login_required
+@guild_access_required
+def logs_page():
+    gid = current_guild_id()
+    guild = get_selected_guild()
+
+    if request.method == "POST":
+        check_csrf()
+
+        channel_id = safe_int(
+            request.form.get("log_channel")
+        )
+
+        if guild and guild.get_channel(channel_id):
+            set_setting(gid, "log_channel", channel_id)
+            flash("تم حفظ روم السجلات", "success")
+        else:
+            flash("اختر روم صحيح", "error")
+
+        return redirect(url_for("logs_page"))
+
+    selected = get_setting(gid, "log_channel")
+    options = channel_choices(guild, selected)
+
+    body = page_content(
+        "السجلات",
+        "حدد الروم الذي يستقبل سجلات البوت",
+        f"""
+        <div class="card">
+            <form method="POST">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <label>روم السجلات</label>
+                <select name="log_channel">{options}</select>
+                <button class="btn">حفظ</button>
+            </form>
+        </div>
+        """
+    )
+
+    return render_page("السجلات", body)
+
+
+async def send_log(guild, title, description, color=0xD5B46A):
+    channel_id = get_setting(guild.id, "log_channel")
 
     if not channel_id:
         return
 
-    channel = guild.get_channel(int(channel_id))
-    if channel:
+    channel = guild.get_channel(safe_int(channel_id))
+
+    if not channel:
+        return
+
+    embed = discord.Embed(
+        title=title,
+        description=description[:4000],
+        color=color,
+        timestamp=discord.utils.utcnow()
+    )
+
+    try:
+        await channel.send(embed=embed)
+    except discord.HTTPException:
+        pass
+
+
+# =========================================================
+# AUTOROLE
+# =========================================================
+
+@app.route("/autorole", methods=["GET", "POST"])
+@login_required
+@guild_access_required
+def autorole_page():
+    gid = current_guild_id()
+    guild = get_selected_guild()
+
+    selected = safe_int(
+        get_setting(gid, "autorole_id", 0)
+    )
+
+    if request.method == "POST":
+        check_csrf()
+
+        role_id = safe_int(request.form.get("role_id"))
+
+        if role_id and guild and guild.get_role(role_id):
+            set_setting(gid, "autorole_id", role_id)
+            flash("تم حفظ الرتبة التلقائية", "success")
+        else:
+            set_setting(gid, "autorole_id", 0)
+            flash("تم إيقاف الرتبة التلقائية", "success")
+
+        return redirect(url_for("autorole_page"))
+
+    options = role_choices(guild, selected)
+
+    body = page_content(
+        "الرتب التلقائية",
+        "إعطاء رتبة للعضو عند دخوله السيرفر",
+        f"""
+        <div class="card">
+            <form method="POST">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <label>الرتبة</label>
+                <select name="role_id">{options}</select>
+                <button class="btn">حفظ</button>
+            </form>
+        </div>
+        """
+    )
+
+    return render_page("الرتب التلقائية", body)
+
+
+# =========================================================
+# WELCOME / LEAVE
+# =========================================================
+
+@app.route("/welcome", methods=["GET", "POST"])
+@login_required
+@guild_access_required
+def welcome_page():
+    gid = current_guild_id()
+    guild = get_selected_guild()
+
+    settings = {
+        "welcome_enabled": get_setting(gid, "welcome_enabled", False),
+        "welcome_channel": get_setting(gid, "welcome_channel", 0),
+        "welcome_text": get_setting(
+            gid,
+            "welcome_text",
+            "حياك الله {user} في سيرفر {server}"
+        ),
+        "welcome_image": get_setting(gid, "welcome_image", ""),
+        "leave_enabled": get_setting(gid, "leave_enabled", False),
+        "leave_channel": get_setting(gid, "leave_channel", 0),
+        "leave_text": get_setting(
+            gid,
+            "leave_text",
+            "غادر {user} السيرفر"
+        )
+    }
+
+    if request.method == "POST":
+        check_csrf()
+
+        set_setting(
+            gid,
+            "welcome_enabled",
+            request.form.get("welcome_enabled") == "on"
+        )
+
+        set_setting(
+            gid,
+            "welcome_channel",
+            safe_int(request.form.get("welcome_channel"))
+        )
+
+        set_setting(
+            gid,
+            "welcome_text",
+            request.form.get("welcome_text", "")[:1800]
+        )
+
+        set_setting(
+            gid,
+            "leave_enabled",
+            request.form.get("leave_enabled") == "on"
+        )
+
+        set_setting(
+            gid,
+            "leave_channel",
+            safe_int(request.form.get("leave_channel"))
+        )
+
+        set_setting(
+            gid,
+            "leave_text",
+            request.form.get("leave_text", "")[:1800]
+        )
+
+        image = request.files.get("welcome_image")
+
+        if image and image.filename:
+            try:
+                image_url = save_upload(image)
+                set_setting(gid, "welcome_image", image_url)
+            except Exception as error:
+                flash(str(error), "error")
+
+        flash("تم حفظ إعدادات الترحيب", "success")
+        return redirect(url_for("welcome_page"))
+
+    welcome_channel_options = channel_choices(
+        guild,
+        safe_int(settings["welcome_channel"])
+    )
+
+    leave_channel_options = channel_choices(
+        guild,
+        safe_int(settings["leave_channel"])
+    )
+
+    def checked(key):
+        return "checked" if settings[key] else ""
+
+    body = page_content(
+        "الترحيب والمغادرة",
+        "خصص رسالة دخول وخروج الأعضاء",
+        f"""
+        <div class="card">
+        <form method="POST" enctype="multipart/form-data">
+            <input type="hidden" name="csrf" value="{csrf_token()}">
+
+            <h3>رسالة الترحيب</h3>
+
+            <label>
+                <input type="checkbox" name="welcome_enabled"
+                style="width:auto" {checked("welcome_enabled")}>
+                تفعيل الترحيب
+            </label>
+
+            <label>روم الترحيب</label>
+            <select name="welcome_channel">
+                {welcome_channel_options}
+            </select>
+
+            <label>نص الترحيب</label>
+            <textarea name="welcome_text">{html.escape(str(settings["welcome_text"]))}</textarea>
+
+            <p class="muted">
+                المتغيرات:
+                {{user}} اسم العضو،
+                {{server}} اسم السيرفر،
+                {{mention}} منشن العضو
+            </p>
+
+            <label>صورة الترحيب</label>
+            <input type="file" name="welcome_image" accept="image/*">
+
+            <hr style="border-color:#29374d;margin:25px 0">
+
+            <h3>رسالة المغادرة</h3>
+
+            <label>
+                <input type="checkbox" name="leave_enabled"
+                style="width:auto" {checked("leave_enabled")}>
+                تفعيل المغادرة
+            </label>
+
+            <label>روم المغادرة</label>
+            <select name="leave_channel">
+                {leave_channel_options}
+            </select>
+
+            <label>نص المغادرة</label>
+            <textarea name="leave_text">{html.escape(str(settings["leave_text"]))}</textarea>
+
+            <button class="btn">حفظ الإعدادات</button>
+        </form>
+        </div>
+        """
+    )
+
+    return render_page("الترحيب", body)
+
+
+# =========================================================
+# VERIFICATION
+# =========================================================
+
+class VerifyView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="تحقق من نفسك",
+        style=discord.ButtonStyle.success,
+        custom_id="l7_verify_member"
+    )
+    async def verify(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+        if not interaction.guild:
+            return
+
+        role_id = get_setting(
+            interaction.guild.id,
+            "verify_role",
+            0
+        )
+
+        role = interaction.guild.get_role(
+            safe_int(role_id)
+        )
+
+        if not role:
+            await interaction.response.send_message(
+                "لم يتم إعداد رتبة التحقق",
+                ephemeral=True
+            )
+            return
+
         try:
-            await channel.send(
-                embed=discord.Embed(
-                    description=message,
-                    color=discord.Color.gold()
-                )
+            await interaction.user.add_roles(
+                role,
+                reason="L7 verification"
+            )
+
+            await interaction.response.send_message(
+                "تم التحقق بنجاح",
+                ephemeral=True
+            )
+
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "البوت لا يملك صلاحية إعطاء هذه الرتبة",
+                ephemeral=True
+            )
+
+
+@app.route("/verification", methods=["GET", "POST"])
+@login_required
+@guild_access_required
+def verification_page():
+    gid = current_guild_id()
+    guild = get_selected_guild()
+
+    if request.method == "POST":
+        check_csrf()
+
+        role_id = safe_int(
+            request.form.get("verify_role")
+        )
+
+        if not guild or not guild.get_role(role_id):
+            flash("اختر رتبة صحيحة", "error")
+            return redirect(url_for("verification_page"))
+
+        set_setting(gid, "verify_role", role_id)
+
+        flash("تم حفظ إعدادات التحقق", "success")
+        return redirect(url_for("verification_page"))
+
+    selected = safe_int(
+        get_setting(gid, "verify_role", 0)
+    )
+
+    body = page_content(
+        "التحقق",
+        "إعداد رتبة التحقق",
+        f"""
+        <div class="card">
+            <form method="POST">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <label>رتبة التحقق</label>
+                <select name="verify_role">
+                    {role_choices(guild, selected)}
+                </select>
+                <button class="btn">حفظ</button>
+            </form>
+        </div>
+        <div class="card" style="margin-top:15px">
+            <h3>رسالة التحقق</h3>
+            <p class="muted">يمكن إرسال لوحة التحقق من خلال أمر البوت.</p>
+            <code>/verify-panel</code>
+        </div>
+        """
+    )
+
+    return render_page("التحقق", body)
+
+
+# =========================================================
+# LOCKDOWN
+# =========================================================
+
+@app.route("/lockdown", methods=["GET", "POST"])
+@login_required
+@guild_access_required
+def lockdown_page():
+    gid = current_guild_id()
+
+    if request.method == "POST":
+        check_csrf()
+
+        action = request.form.get("action")
+
+        try:
+            if action == "lock":
+                run_discord(lock_guild(gid))
+                flash("تم تنفيذ القفل", "success")
+
+            elif action == "unlock":
+                run_discord(unlock_guild(gid))
+                flash("تم تنفيذ فتح القفل", "success")
+
+        except Exception as error:
+            flash("تعذر تنفيذ العملية: " + str(error), "error")
+
+        return redirect(url_for("lockdown_page"))
+
+    body = page_content(
+        "القفل العام",
+        "قفل أو فتح إرسال الرسائل في رومات السيرفر",
+        f"""
+        <div class="card">
+            <form method="POST">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <button class="btn danger full" name="action" value="lock">
+                    🔒 قفل الرومات
+                </button>
+                <button class="btn success full" name="action" value="unlock">
+                    🔓 فتح الرومات
+                </button>
+            </form>
+            <p class="muted">
+                يحفظ النظام صلاحيات الإرسال السابقة ويستعيدها عند الفتح.
+            </p>
+        </div>
+        """
+    )
+
+    return render_page("القفل العام", body)
+
+
+async def lock_guild(guild_id):
+    guild = bot.get_guild(guild_id)
+
+    if not guild:
+        raise RuntimeError("السيرفر غير متاح")
+
+    saved = {}
+
+    for channel in guild.text_channels:
+        overwrite = channel.overwrites_for(guild.default_role)
+
+        saved[str(channel.id)] = {
+            "send_messages": overwrite.send_messages
+        }
+
+        overwrite.send_messages = False
+
+        try:
+            await channel.set_permissions(
+                guild.default_role,
+                overwrite=overwrite,
+                reason="L7 lockdown"
             )
         except discord.HTTPException:
-            pass
+            continue
+
+    set_setting(guild_id, "lockdown_saved", saved)
 
 
-def get_guild(guild_id):
-    try:
-        return bot.get_guild(int(guild_id))
-    except (TypeError, ValueError):
-        return None
+async def unlock_guild(guild_id):
+    guild = bot.get_guild(guild_id)
 
+    if not guild:
+        raise RuntimeError("السيرفر غير متاح")
 
-def channel_choices(guild):
-    return [
-        f'<option value="{c.id}">{discord.utils.escape_markdown(c.name)}</option>'
-        for c in guild.text_channels
-    ]
+    saved = get_setting(guild_id, "lockdown_saved", {})
 
+    for channel in guild.text_channels:
+        old = saved.get(str(channel.id))
 
-def role_choices(guild):
-    return [
-        f'<option value="{r.id}">{discord.utils.escape_markdown(r.name)}</option>'
-        for r in guild.roles if not r.is_default()
-    ]
+        if old is None:
+            continue
 
+        overwrite = channel.overwrites_for(guild.default_role)
 
-# =========================================================
-# DASHBOARD HOME AND GUILD PAGES
-# =========================================================
+        overwrite.send_messages = old.get("send_messages")
 
-@app.route("/")
-@login_required
-def home():
-    guilds = [
-        g for g in get_user_guilds()
-        if can_manage_guild(g)
-    ]
-
-    cards = ""
-    for g in guilds:
-        icon = ""
-        if g.get("icon"):
-            icon = (
-                f'https://cdn.discordapp.com/icons/{g["id"]}/'
-                f'{g["icon"]}.png'
+        try:
+            await channel.set_permissions(
+                guild.default_role,
+                overwrite=overwrite,
+                reason="L7 lockdown release"
             )
+        except discord.HTTPException:
+            continue
 
-        cards += f"""
-        <div class="card">
-          <h2>{discord.utils.escape_markdown(g["name"])}</h2>
-          <p class="muted">Server ID: {g["id"]}</p>
-          <a class="btn" href="/guild/{g["id"]}">فتح لوحة التحكم</a>
-        </div>
-        """
-
-    if not cards:
-        cards = '<div class="card">ما عندك سيرفرات تملك صلاحية إدارتها.</div>'
-
-    return page(
-        "لوحة L7 الرئيسية",
-        f"""
-        <div class="card">
-          <h2>أهلاً {session["user"].get("username","User")}</h2>
-          <p>اختر السيرفر الذي تريد إدارته.</p>
-          <a class="btn" href="/install">Add App - إضافة البوت</a>
-        </div>
-        <div class="grid">{cards}</div>
-        """
-    )
+    set_setting(guild_id, "lockdown_saved", {})
 
 
-@app.route("/guild/<guild_id>")
+# =========================================================
+# AUTO REPLIES
+# =========================================================
+
+@app.route("/autoreplies", methods=["GET", "POST"])
 @login_required
-def guild_home(guild_id):
-    g = require_guild(guild_id)
-    guild = get_guild(guild_id)
-    bot_status = "متصل" if guild else "غير موجود في السيرفر"
+@guild_access_required
+def autoreplies_page():
+    gid = current_guild_id()
 
-    links = [
-        ("Embed Builder", "embeds"),
-        ("الترحيب والمغادرة", "welcome"),
-        ("الرتب التلقائية", "autorole"),
-        ("الردود التلقائية", "autoreplies"),
-        ("التذاكر", "tickets"),
-        ("الحماية", "protection"),
-        ("الإشراف", "moderation"),
-        ("السجلات", "logs"),
-        ("التحقق", "verification"),
-        ("قفل السيرفر", "lockdown")
-    ]
+    replies = get_setting(gid, "auto_replies", {})
 
-    nav = "".join(
-        f'<a href="/guild/{guild_id}/{path}">{name}</a>'
-        for name, path in links
-    )
+    if request.method == "POST":
+        check_csrf()
 
-    return page(
-        g["name"],
+        trigger = request.form.get("trigger", "").strip()
+        response = request.form.get("response", "").strip()
+
+        if not trigger or not response:
+            flash("اكتب الكلمة والرد", "error")
+        elif len(trigger) > 100 or len(response) > 1800:
+            flash("النص أطول من الحد المسموح", "error")
+        else:
+            replies[trigger.lower()] = response
+            set_setting(gid, "auto_replies", replies)
+            flash("تمت إضافة الرد التلقائي", "success")
+
+        return redirect(url_for("autoreplies_page"))
+
+    if request.form.get("delete"):
+        pass
+
+    items = ""
+
+    for trigger, response in replies.items():
+        items += f"""
+        <div class="item">
+            <b>{html.escape(trigger)}</b>
+            <p>{html.escape(response)}</p>
+            <form method="POST" action="/autoreplies/delete">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <input type="hidden" name="trigger" value="{html.escape(trigger, quote=True)}">
+                <button class="btn danger">حذف</button>
+            </form>
+        </div>
+        """
+
+    body = page_content(
+        "الردود التلقائية",
+        "أضف كلمة أو عبارة واجعل البوت يرد عليها",
         f"""
         <div class="card">
-          <h2>حالة البوت: {bot_status}</h2>
-          <p class="muted">معرّف السيرفر: {guild_id}</p>
+            <form method="POST">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <label>الكلمة أو العبارة</label>
+                <input name="trigger" required>
+                <label>الرد</label>
+                <textarea name="response" required></textarea>
+                <button class="btn">إضافة رد</button>
+            </form>
         </div>
-        <div class="grid">{nav}</div>
+        <div class="card" style="margin-top:15px">
+            <h3>الردود الحالية</h3>
+            {items or '<p class="muted">لا توجد ردود محفوظة</p>'}
+        </div>
         """
     )
+
+    return render_page("الردود التلقائية", body)
+
+
+@app.route("/autoreplies/delete", methods=["POST"])
+@login_required
+@guild_access_required
+def delete_autoreply():
+    check_csrf()
+
+    gid = current_guild_id()
+    trigger = request.form.get("trigger", "").lower()
+
+    replies = get_setting(gid, "auto_replies", {})
+    replies.pop(trigger, None)
+
+    set_setting(gid, "auto_replies", replies)
+
+    flash("تم حذف الرد", "success")
+    return redirect(url_for("autoreplies_page"))
 
 
 # =========================================================
 # EMBED BUILDER
 # =========================================================
 
-def embed_form(guild, data=None, embed_id=None):
-    data = data or {}
-
-    channels = channel_choices(guild)
-    channel_options_html = (
-        '<option value="">اختر الروم</option>' + "".join(channels)
-    )
-
-    fields = data.get("fields", [])
-    fields_text = "\n".join(
-        f'{f.get("name","")} | {f.get("value","")} | '
-        f'{"yes" if f.get("inline") else "no"}'
-        for f in fields
-    )
-
-    def selected(value):
-        return "selected" if str(data.get("channel_id", "")) == str(value) else ""
-
-    for c in guild.text_channels:
-        channel_options_html = channel_options_html.replace(
-            f'value="{c.id}"',
-            f'value="{c.id}" {selected(c.id)}'
-        )
-
-    action = (
-        f"/guild/{guild.id}/embeds/save"
-        if not embed_id else
-        f"/guild/{guild.id}/embeds/save/{embed_id}"
-    )
-
-    return f"""
-    <div class="grid">
-      <div class="card">
-        <h2>محرر الإيمبد</h2>
-        <form method="post" action="{action}" enctype="multipart/form-data">
-          <input type="hidden" name="csrf" value="{csrf_token()}">
-
-          <label>اسم الإيمبد للحفظ</label>
-          <input name="name" required maxlength="70"
-            value="{data.get("name","")}" placeholder="مثال: ترحيب">
-
-          <label>الروم</label>
-          <select name="channel_id" required>{channel_options_html}</select>
-
-          <label>العنوان</label>
-          <input name="title" maxlength="256"
-            value="{data.get("title","")}" placeholder="عنوان الإيمبد">
-
-          <label>الوصف</label>
-          <textarea name="description" maxlength="4000"
-            placeholder="اكتب محتوى الإيمبد هنا">{data.get("description","")}</textarea>
-
-          <label>لون الإيمبد (HEX)</label>
-          <input name="color" value="{data.get("color","#D8B45A")}"
-            placeholder="#D8B45A">
-
-          <label>رابط الصورة الكبيرة (اختياري)</label>
-          <input name="image_url" value="{data.get("image_url","")}"
-            placeholder="https://...">
-
-          <label>أو ارفع صورة من جهازك</label>
-          <input type="file" name="image_file" accept="image/*">
-
-          <label>رابط الصورة المصغرة</label>
-          <input name="thumbnail_url"
-            value="{data.get("thumbnail_url","")}" placeholder="https://...">
-
-          <label>اسم الكاتب</label>
-          <input name="author" value="{data.get("author","")}">
-
-          <label>رابط الكاتب (اختياري)</label>
-          <input name="author_url" value="{data.get("author_url","")}">
-
-          <label>نص التذييل</label>
-          <input name="footer" value="{data.get("footer","")}">
-
-          <label>الحقول - كل سطر بهذا الشكل: الاسم | المحتوى | yes/no</label>
-          <textarea name="fields" placeholder="القوانين | اقرأ القوانين | no">{fields_text}</textarea>
-
-          <label>نص زر الرابط</label>
-          <input name="button_label" value="{data.get("button_label","")}">
-
-          <label>رابط الزر (https فقط)</label>
-          <input name="button_url" value="{data.get("button_url","")}">
-
-          <button type="submit">حفظ الإيمبد</button>
-        </form>
-      </div>
-
-      <div class="card">
-        <h2>معاينة الإيمبد</h2>
-        <p class="muted">المعاينة هنا تقريبية، والشكل النهائي يظهر في Discord.</p>
-        <div id="preview" style="background:#18243a;border-right:5px solid #d8b45a;padding:15px;border-radius:8px">
-          <h3 id="p-title"></h3>
-          <p id="p-description"></p>
-          <img id="p-image" class="preview" style="display:none">
-          <p id="p-footer" class="muted"></p>
-        </div>
-      </div>
-    </div>
-
- <script>
-const fields = ["title","description","color","footer","image_url"];
-
-function updatePreview() {{
-  document.getElementById("p-title").textContent =
-    document.querySelector('[name=title]').value;
-
-  document.getElementById("p-description").textContent =
-    document.querySelector('[name=description]').value;
-
-  document.getElementById("p-footer").textContent =
-    document.querySelector('[name=footer]').value;
-
-  const color = document.querySelector('[name=color]').value;
-
-  if (/^#[0-9a-fA-F]{{6}}$/.test(color)) {{
-    document.getElementById("preview").style.borderColor = color;
-  }}
-
-  const url = document.querySelector('[name=image_url]').value;
-  const image = document.getElementById("p-image");
-
-  if (url) {{
-    image.src = url;
-    image.style.display = "block";
-  }} else {{
-    image.style.display = "none";
-  }}
-}}
-
-document.querySelectorAll("input, textarea").forEach(function(element) {{
-  element.addEventListener("input", updatePreview);
-}});
-
-updatePreview();
-</script>
-    """
+def get_embeds(guild_id):
+    with db() as con:
+        return con.execute(
+            "SELECT * FROM embeds WHERE guild_id=? ORDER BY id DESC",
+            (str(guild_id),)
+        ).fetchall()
 
 
-@app.route("/guild/<guild_id>/embeds")
+@app.route("/embeds")
 @login_required
-def embeds_page(guild_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
+@guild_access_required
+def embeds_page():
+    gid = current_guild_id()
+    embeds = get_embeds(gid)
 
-    if not guild:
-        return page("Embed Builder", "<div class='card'>البوت غير موجود في السيرفر.</div>")
-
-    rows = get_embeds(guild_id)
     items = ""
 
-    for row in rows:
+    for item in embeds:
+        name = html.escape(item["name"])
+
         items += f"""
-        <div class="card">
-          <h3>{discord.utils.escape_markdown(row["name"])}</h3>
-          <a class="btn" href="/guild/{guild_id}/embeds/edit/{row["id"]}">تعديل</a>
-          <a class="btn secondary" href="/guild/{guild_id}/embeds/duplicate/{row["id"]}">نسخ</a>
-          <form method="post" action="/guild/{guild_id}/embeds/delete/{row["id"]}" style="display:inline">
-            <input type="hidden" name="csrf" value="{csrf_token()}">
-            <button class="danger">حذف</button>
-          </form>
+        <div class="item">
+            <h3>{name}</h3>
+            <div class="row">
+                <a class="btn" href="/embeds/edit/{item['id']}">تعديل</a>
+                <a class="btn secondary" href="/embeds/duplicate/{item['id']}">نسخ</a>
+                <a class="btn success" href="/embeds/send/{item['id']}">إرسال</a>
+                <form method="POST" action="/embeds/delete/{item['id']}">
+                    <input type="hidden" name="csrf" value="{csrf_token()}">
+                    <button class="btn danger">حذف</button>
+                </form>
+            </div>
         </div>
         """
 
-    return page(
-        "Embed Builder",
+    body = page_content(
+        "منشئ الإيمبدات",
+        "أنشئ إيمبدات متعددة واحفظها وأرسلها للسيرفر",
         f"""
-        <div class="card">
-          <a class="btn" href="/guild/{guild_id}/embeds/new">إنشاء إيمبد جديد</a>
-          <p class="muted">يمكنك حفظ عدة إيمبدات لكل سيرفر.</p>
+        <a class="btn" href="/embeds/new">+ إنشاء إيمبد جديد</a>
+        <div class="card" style="margin-top:15px">
+            {items or '<p class="muted">لم تنشئ أي إيمبد حتى الآن</p>'}
         </div>
-        {items or '<div class="card">ما فيه إيمبدات محفوظة حتى الآن.</div>'}
         """
     )
 
+    return render_page("الإيمبدات", body)
 
-@app.route("/guild/<guild_id>/embeds/new")
+
+@app.route("/embeds/new", methods=["GET", "POST"])
 @login_required
-def new_embed(guild_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
-    if not guild:
-        abort(503)
-    return page("إنشاء إيمبد", embed_form(guild))
+@guild_access_required
+def embed_new():
+    return embed_form()
 
 
-@app.route("/guild/<guild_id>/embeds/edit/<int:embed_id>")
+@app.route("/embeds/edit/<int:embed_id>", methods=["GET", "POST"])
 @login_required
-def edit_embed(guild_id, embed_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
-    row = get_embed(guild_id, embed_id)
+@guild_access_required
+def embed_edit(embed_id):
+    gid = current_guild_id()
 
-    if not guild or not row:
+    with db() as con:
+        item = con.execute(
+            "SELECT * FROM embeds WHERE id=? AND guild_id=?",
+            (embed_id, str(gid))
+        ).fetchone()
+
+    if not item:
         abort(404)
 
-    data = json.loads(row["data"])
-    data["name"] = row["name"]
-    return page("تعديل الإيمبد", embed_form(guild, data, embed_id))
+    return embed_form(item)
 
 
-@app.route("/guild/<guild_id>/embeds/save", methods=["POST"])
-@app.route("/guild/<guild_id>/embeds/save/<int:embed_id>", methods=["POST"])
-@login_required
-def save_embed_route(guild_id, embed_id=None):
-    require_guild(guild_id)
-    check_csrf()
+def embed_form(item=None):
+    gid = current_guild_id()
+    guild = get_selected_guild()
 
-    name = request.form.get("name", "").strip()
-    title = request.form.get("title", "").strip()
-    description = request.form.get("description", "").strip()
-    color = request.form.get("color", "#D8B45A").strip()
+    data = {}
 
-    if not name:
-        abort(400, "Embed name is required")
+    if item:
+        try:
+            data = json.loads(item["data"])
+        except Exception:
+            data = {}
 
-    if not color.startswith("#") or len(color) != 7:
-        color = "#D8B45A"
-
-    try:
-        int(color[1:], 16)
-    except ValueError:
-        color = "#D8B45A"
-
-    image_url = request.form.get("image_url", "").strip()
-    upload = request.files.get("image_file")
-
-    if upload and upload.filename:
-        filename = secure_filename(upload.filename)
-        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-        if ext not in ALLOWED_EXTENSIONS:
-            abort(400, "Unsupported image type")
-
-        stored_name = f"{uuid.uuid4().hex}.{ext}"
-        upload.save(UPLOAD_DIR / stored_name)
-        image_url = f"{PUBLIC_URL}/uploads/{stored_name}"
-
-    fields = []
-    for line in request.form.get("fields", "").splitlines():
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) >= 2 and parts[0] and parts[1]:
-            fields.append({
-                "name": parts[0][:256],
-                "value": parts[1][:1024],
-                "inline": len(parts) >= 3 and parts[2].lower() == "yes"
-            })
-
-    data = {
-        "channel_id": request.form.get("channel_id", ""),
-        "title": title[:256],
-        "description": description[:4000],
-        "color": color,
-        "image_url": image_url,
-        "thumbnail_url": request.form.get("thumbnail_url", "").strip(),
-        "author": request.form.get("author", "").strip()[:256],
-        "author_url": request.form.get("author_url", "").strip(),
-        "footer": request.form.get("footer", "").strip()[:2048],
-        "fields": fields[:25],
-        "button_label": request.form.get("button_label", "").strip()[:80],
-        "button_url": request.form.get("button_url", "").strip()
+    defaults = {
+        "name": "إيمبد جديد",
+        "title": "",
+        "description": "",
+        "color": "#d5b46a",
+        "footer": "",
+        "author": "",
+        "thumbnail": "",
+        "image": "",
+        "button_label": "",
+        "button_url": "",
+        "fields": ""
     }
 
-    save_embed(guild_id, name, data, embed_id)
-    flash("تم حفظ الإيمبد.")
-    return redirect(f"/guild/{guild_id}/embeds")
+    for key, value in defaults.items():
+        data.setdefault(key, value)
+
+    if request.method == "POST":
+        check_csrf()
+
+        name = request.form.get("name", "").strip()
+        if not name:
+            name = "إيمبد بدون اسم"
+
+        data = {
+            "name": name[:80],
+            "title": request.form.get("title", "")[:256],
+            "description": request.form.get("description", "")[:4000],
+            "color": request.form.get("color", "#d5b46a"),
+            "footer": request.form.get("footer", "")[:2048],
+            "author": request.form.get("author", "")[:256],
+            "thumbnail": request.form.get("thumbnail", "")[:500],
+            "image": request.form.get("image", "")[:500],
+            "button_label": request.form.get("button_label", "")[:80],
+            "button_url": request.form.get("button_url", "")[:500],
+            "fields": request.form.get("fields", "")[:4000]
+        }
+
+        for field_name in ("image_file", "thumbnail_file"):
+            uploaded = request.files.get(field_name)
+
+            if uploaded and uploaded.filename:
+                try:
+                    image_url = save_upload(uploaded)
+
+                    if field_name == "image_file":
+                        data["image"] = image_url
+                    else:
+                        data["thumbnail"] = image_url
+
+                except Exception as error:
+                    flash(str(error), "error")
+                    return redirect(request.url)
+
+        if item:
+            with db() as con:
+                con.execute(
+                    "UPDATE embeds SET name=?,data=? WHERE id=? AND guild_id=?",
+                    (
+                        data["name"],
+                        json.dumps(data, ensure_ascii=False),
+                        item["id"],
+                        str(gid)
+                    )
+                )
+        else:
+            with db() as con:
+                con.execute(
+                    "INSERT INTO embeds(guild_id,name,data,created_at) VALUES(?,?,?,?)",
+                    (
+                        str(gid),
+                        data["name"],
+                        json.dumps(data, ensure_ascii=False),
+                        int(time.time())
+                    )
+                )
+
+        flash("تم حفظ الإيمبد", "success")
+        return redirect(url_for("embeds_page"))
+
+    def value(key):
+        return html.escape(str(data.get(key, "")), quote=True)
+
+    preview_description = html.escape(
+        str(data.get("description", ""))
+    )
+
+    body = page_content(
+        "محرر الإيمبد",
+        "خصص محتوى الإيمبد وشكله",
+        f"""
+        <div class="grid">
+        <div class="card">
+        <form method="POST" enctype="multipart/form-data">
+            <input type="hidden" name="csrf" value="{csrf_token()}">
+
+            <label>اسم الإيمبد داخل اللوحة</label>
+            <input name="name" value="{value('name')}" required>
+
+            <label>العنوان</label>
+            <input name="title" maxlength="256" value="{value('title')}">
+
+            <label>الوصف</label>
+            <textarea name="description">{html.escape(str(data.get("description","")))}</textarea>
+
+            <label>لون الإيمبد</label>
+            <input type="color" name="color" value="{value('color')}">
+
+            <label>اسم الكاتب</label>
+            <input name="author" value="{value('author')}">
+
+            <label>الفوتر</label>
+            <input name="footer" value="{value('footer')}">
+
+            <label>الصورة الكبيرة - رابط</label>
+            <input name="image" value="{value('image')}">
+
+            <label>أو اختر صورة من جهازك</label>
+            <input type="file" name="image_file" accept="image/*">
+
+            <label>الصورة المصغرة - رابط</label>
+            <input name="thumbnail" value="{value('thumbnail')}">
+
+            <label>أو اختر صورة مصغرة من جهازك</label>
+            <input type="file" name="thumbnail_file" accept="image/*">
+
+            <label>الحقول - كل سطر عنوان|وصف</label>
+            <textarea name="fields">{html.escape(str(data.get("fields","")))}</textarea>
+
+            <label>نص الزر</label>
+            <input name="button_label" value="{value('button_label')}">
+
+            <label>رابط الزر</label>
+            <input name="button_url" value="{value('button_url')}">
+
+            <button class="btn full">حفظ الإيمبد</button>
+        </form>
+        </div>
+
+        <div class="card">
+            <h3>معاينة الإيمبد</h3>
+            <div class="preview" id="preview">
+                <b id="p-title">{html.escape(str(data.get("title","")))}</b>
+                <p id="p-description">{preview_description}</p>
+                <div class="muted" id="p-footer">
+                    {html.escape(str(data.get("footer","")))}
+                </div>
+            </div>
+            <p class="muted">
+                المعاينة تقريبية. شكل Discord النهائي قد يختلف قليلا.
+            </p>
+        </div>
+        </div>
+
+        <script>
+        const titleInput = document.querySelector('[name="title"]');
+        const descInput = document.querySelector('[name="description"]');
+        const footerInput = document.querySelector('[name="footer"]');
+
+        titleInput.addEventListener("input", function() {{
+            document.getElementById("p-title").textContent = this.value;
+        }});
+
+        descInput.addEventListener("input", function() {{
+            document.getElementById("p-description").textContent = this.value;
+        }});
+
+        footerInput.addEventListener("input", function() {{
+            document.getElementById("p-footer").textContent = this.value;
+        }});
+        </script>
+        """
+    )
+
+    return render_page("محرر الإيمبد", body)
 
 
-@app.route("/guild/<guild_id>/embeds/delete/<int:embed_id>", methods=["POST"])
+@app.route("/embeds/delete/<int:embed_id>", methods=["POST"])
 @login_required
-def delete_embed_route(guild_id, embed_id):
-    require_guild(guild_id)
+@guild_access_required
+def embed_delete(embed_id):
     check_csrf()
 
-    con = db()
-    con.execute(
-        "DELETE FROM embeds WHERE id=? AND guild_id=?",
-        (embed_id, str(guild_id))
-    )
-    con.commit()
-    con.close()
+    with db() as con:
+        con.execute(
+            "DELETE FROM embeds WHERE id=? AND guild_id=?",
+            (embed_id, str(current_guild_id()))
+        )
 
-    flash("تم حذف الإيمبد.")
-    return redirect(f"/guild/{guild_id}/embeds")
+    flash("تم حذف الإيمبد", "success")
+    return redirect(url_for("embeds_page"))
 
 
-@app.route("/guild/<guild_id>/embeds/duplicate/<int:embed_id>")
+@app.route("/embeds/duplicate/<int:embed_id>")
 @login_required
-def duplicate_embed(guild_id, embed_id):
-    require_guild(guild_id)
-    row = get_embed(guild_id, embed_id)
+@guild_access_required
+def embed_duplicate(embed_id):
+    gid = current_guild_id()
 
-    if not row:
+    with db() as con:
+        item = con.execute(
+            "SELECT * FROM embeds WHERE id=? AND guild_id=?",
+            (embed_id, str(gid))
+        ).fetchone()
+
+        if not item:
+            abort(404)
+
+        data = json.loads(item["data"])
+        data["name"] = data.get("name", "Embed") + " - نسخة"
+
+        con.execute(
+            "INSERT INTO embeds(guild_id,name,data,created_at) VALUES(?,?,?,?)",
+            (
+                str(gid),
+                data["name"],
+                json.dumps(data, ensure_ascii=False),
+                int(time.time())
+            )
+        )
+
+    flash("تم نسخ الإيمبد", "success")
+    return redirect(url_for("embeds_page"))
+
+
+@app.route("/embeds/send/<int:embed_id>", methods=["GET", "POST"])
+@login_required
+@guild_access_required
+def embed_send(embed_id):
+    gid = current_guild_id()
+    guild = get_selected_guild()
+
+    with db() as con:
+        item = con.execute(
+            "SELECT * FROM embeds WHERE id=? AND guild_id=?",
+            (embed_id, str(gid))
+        ).fetchone()
+
+    if not item:
         abort(404)
 
-    save_embed(
-        guild_id,
-        row["name"] + " - نسخة",
-        json.loads(row["data"])
+    if request.method == "POST":
+        check_csrf()
+
+        channel_id = safe_int(
+            request.form.get("channel_id")
+        )
+
+        if not guild or not guild.get_channel(channel_id):
+            flash("الروم غير صحيح", "error")
+            return redirect(request.url)
+
+        try:
+            run_discord(
+                send_saved_embed(gid, embed_id, channel_id)
+            )
+
+            flash("تم إرسال الإيمبد", "success")
+            return redirect(url_for("embeds_page"))
+
+        except Exception as error:
+            flash("تعذر الإرسال: " + str(error), "error")
+
+    body = page_content(
+        "إرسال الإيمبد",
+        "اختر الروم الذي تريد إرسال الإيمبد إليه",
+        f"""
+        <div class="card">
+            <form method="POST">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <label>الروم</label>
+                <select name="channel_id">
+                    {channel_choices(guild)}
+                </select>
+                <button class="btn full">إرسال الإيمبد</button>
+            </form>
+        </div>
+        """
     )
-    flash("تم نسخ الإيمبد.")
-    return redirect(f"/guild/{guild_id}/embeds")
+
+    return render_page("إرسال الإيمبد", body)
 
 
-@app.route("/uploads/<path:filename>")
-def uploaded_file(filename):
-    from flask import send_from_directory
-    return send_from_directory(UPLOAD_DIR, filename)
+async def send_saved_embed(guild_id, embed_id, channel_id):
+    guild = bot.get_guild(guild_id)
 
+    if not guild:
+        raise RuntimeError("السيرفر غير موجود")
 
-# =========================================================
-# EMBED SENDING
-# =========================================================
+    channel = guild.get_channel(channel_id)
 
-class EmbedLinkView(discord.ui.View):
-    def __init__(self, label, url):
-        super().__init__(timeout=None)
-        self.add_item(discord.ui.Button(
-            label=label,
-            url=url,
-            style=discord.ButtonStyle.link
-        ))
+    if not channel:
+        raise RuntimeError("الروم غير موجود")
 
+    with db() as con:
+        item = con.execute(
+            "SELECT data FROM embeds WHERE id=? AND guild_id=?",
+            (embed_id, str(guild_id))
+        ).fetchone()
 
-def build_discord_embed(data):
-    color = discord.Color.gold()
+    if not item:
+        raise RuntimeError("الإيمبد غير موجود")
+
+    data = json.loads(item["data"])
 
     try:
-        color = discord.Color(int(data.get("color", "#D8B45A").replace("#", ""), 16))
+        color_value = int(
+            str(data.get("color", "#d5b46a")).replace("#", ""),
+            16
+        )
     except Exception:
-        pass
+        color_value = 0xD5B46A
 
     embed = discord.Embed(
         title=data.get("title") or None,
         description=data.get("description") or None,
-        color=color
+        color=color_value
     )
 
-    if data.get("image_url"):
-        embed.set_image(url=data["image_url"])
-
-    if data.get("thumbnail_url"):
-        embed.set_thumbnail(url=data["thumbnail_url"])
-
     if data.get("author"):
-        author_url = data.get("author_url", "")
-        if author_url.startswith("https://"):
-            embed.set_author(name=data["author"], url=author_url)
-        else:
-            embed.set_author(name=data["author"])
+        embed.set_author(name=data["author"])
 
     if data.get("footer"):
         embed.set_footer(text=data["footer"])
 
-    for field in data.get("fields", [])[:25]:
-        embed.add_field(
-            name=field["name"][:256],
-            value=field["value"][:1024],
-            inline=bool(field.get("inline"))
-        )
+    if data.get("image"):
+        embed.set_image(url=data["image"])
 
-    return embed
+    if data.get("thumbnail"):
+        embed.set_thumbnail(url=data["thumbnail"])
 
+    for line in data.get("fields", "").splitlines():
+        if "|" not in line:
+            continue
 
-@app.route("/guild/<guild_id>/embeds/send/<int:embed_id>", methods=["POST"])
-@login_required
-def send_embed_route(guild_id, embed_id):
-    require_guild(guild_id)
-    check_csrf()
+        name, value = line.split("|", 1)
 
-    row = get_embed(guild_id, embed_id)
-    if not row:
-        abort(404)
+        if name.strip() and value.strip():
+            embed.add_field(
+                name=name.strip()[:256],
+                value=value.strip()[:1024],
+                inline=False
+            )
 
-    data = json.loads(row["data"])
-    guild = get_guild(guild_id)
-
-    if not guild:
-        abort(503)
-
-    channel = guild.get_channel(int(data.get("channel_id", 0)))
-    if not isinstance(channel, discord.TextChannel):
-        abort(400, "Invalid channel")
-
-    embed = build_discord_embed(data)
     view = None
 
-    label = data.get("button_label", "")
-    url = data.get("button_url", "")
+    button_label = data.get("button_label")
+    button_url = data.get("button_url")
 
-    if label and url.startswith("https://"):
-        view = EmbedLinkView(label, url)
+    if button_label and button_url:
+        if not button_url.startswith(("https://", "http://")):
+            raise RuntimeError("رابط الزر غير صالح")
 
-    future = asyncio.run_coroutine_threadsafe(
-        channel.send(embed=embed, view=view),
-        bot.loop
-    )
-
-    try:
-        future.result(timeout=20)
-    except Exception as exc:
-        app.logger.exception("Embed send failed")
-        flash("تعذر إرسال الإيمبد: " + str(exc)[:150])
-    else:
-        flash("تم إرسال الإيمبد بنجاح.")
-
-    return redirect(f"/guild/{guild_id}/embeds")
-
-
-# =========================================================
-# WELCOME / LEAVE / AUTOROLE
-# =========================================================
-
-@app.route("/guild/<guild_id>/welcome", methods=["GET", "POST"])
-@login_required
-def welcome_page(guild_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
-
-    if not guild:
-        abort(503)
-
-    settings = get_settings(guild_id)
-
-    if request.method == "POST":
-        check_csrf()
-        settings["welcome_enabled"] = request.form.get("welcome_enabled") == "on"
-        settings["welcome_channel"] = request.form.get("welcome_channel", "")
-        settings["welcome_message"] = request.form.get("welcome_message", "")[:1800]
-        settings["leave_enabled"] = request.form.get("leave_enabled") == "on"
-        settings["leave_channel"] = request.form.get("leave_channel", "")
-        settings["leave_message"] = request.form.get("leave_message", "")[:1800]
-        settings["welcome_image"] = request.form.get("welcome_image", "")
-        save_settings(guild_id, settings)
-        flash("تم حفظ إعدادات الترحيب والمغادرة.")
-        return redirect(request.path)
-
-    channels = '<option value="">اختر روم</option>' + "".join(channel_choices(guild))
-
-    body = f"""
-    <div class="card">
-      <form method="post">
-        <input type="hidden" name="csrf" value="{csrf_token()}">
-        <label><input type="checkbox" name="welcome_enabled"
-          {"checked" if settings["welcome_enabled"] else ""}> تفعيل الترحيب</label>
-        <label>روم الترحيب</label>
-        <select name="welcome_channel">{channels}</select>
-        <label>رسالة الترحيب - المتغيرات: {{user}} و {{server}}</label>
-        <textarea name="welcome_message">{settings["welcome_message"]}</textarea>
-        <label>رابط صورة الترحيب</label>
-        <input name="welcome_image" value="{settings["welcome_image"]}">
-        <hr>
-        <label><input type="checkbox" name="leave_enabled"
-          {"checked" if settings["leave_enabled"] else ""}> تفعيل رسالة المغادرة</label>
-        <label>روم المغادرة</label>
-        <select name="leave_channel">{channels}</select>
-        <label>رسالة المغادرة</label>
-        <textarea name="leave_message">{settings["leave_message"]}</textarea>
-        <button>حفظ الإعدادات</button>
-      </form>
-    </div>
-    """
-    return page("الترحيب والمغادرة", body)
-
-
-@app.route("/guild/<guild_id>/autorole", methods=["GET", "POST"])
-@login_required
-def autorole_page(guild_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
-
-    if not guild:
-        abort(503)
-
-    settings = get_settings(guild_id)
-
-    if request.method == "POST":
-        check_csrf()
-        settings["autorole"] = request.form.get("autorole", "")
-        save_settings(guild_id, settings)
-        flash("تم حفظ الرتبة التلقائية.")
-        return redirect(request.path)
-
-    options = '<option value="">بدون رتبة</option>'
-    for role in guild.roles:
-        if role.is_default() or role.managed:
-            continue
-        selected = "selected" if str(role.id) == str(settings["autorole"]) else ""
-        options += f'<option value="{role.id}" {selected}>{discord.utils.escape_markdown(role.name)}</option>'
-
-    return page("الرتبة التلقائية", f"""
-      <div class="card">
-        <form method="post">
-          <input type="hidden" name="csrf" value="{csrf_token()}">
-          <label>اختر الرتبة</label>
-          <select name="autorole">{options}</select>
-          <button>حفظ</button>
-        </form>
-      </div>
-    """)
-
-
-# =========================================================
-# PROTECTION / LOGS / LOCKDOWN
-# =========================================================
-
-@app.route("/guild/<guild_id>/protection", methods=["GET", "POST"])
-@login_required
-def protection_page(guild_id):
-    require_guild(guild_id)
-    settings = get_settings(guild_id)
-
-    if request.method == "POST":
-        check_csrf()
-        for key in (
-            "anti_spam", "anti_raid", "anti_nuke",
-            "automod", "block_links"
-        ):
-            settings[key] = request.form.get(key) == "on"
-
-        settings["blocked_words"] = [
-            w.strip().lower()
-            for w in request.form.get("blocked_words", "").splitlines()
-            if w.strip()
-        ][:100]
-
-        save_settings(guild_id, settings)
-        flash("تم حفظ إعدادات الحماية.")
-        return redirect(request.path)
-
-    def check(name, key):
-        return (
-            f'<label><input type="checkbox" name="{name}" '
-            f'{"checked" if settings[key] else ""}> {name}</label>'
-        )
-
-    words = "\n".join(settings.get("blocked_words", []))
-
-    return page("أنظمة الحماية", f"""
-    <div class="card">
-      <form method="post">
-        <input type="hidden" name="csrf" value="{csrf_token()}">
-        {check("anti_spam", "anti_spam")}
-        {check("anti_raid", "anti_raid")}
-        {check("anti_nuke", "anti_nuke")}
-        {check("automod", "automod")}
-        {check("block_links", "block_links")}
-        <label>الكلمات المحظورة - كل كلمة في سطر</label>
-        <textarea name="blocked_words">{words}</textarea>
-        <button>حفظ الحماية</button>
-      </form>
-    </div>
-    <div class="card">
-      <p class="muted">
-      Anti-Nuke يسجل الأحداث الخطرة ويرسل تنبيهات للمشرفين.
-      لا ينفذ حظرًا جماعيًا أو طردًا تلقائيًا.
-      </p>
-    </div>
-    """)
-
-
-@app.route("/guild/<guild_id>/logs", methods=["GET", "POST"])
-@login_required
-def logs_page(guild_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
-
-    if not guild:
-        abort(503)
-
-    settings = get_settings(guild_id)
-
-    if request.method == "POST":
-        check_csrf()
-        settings["log_channel"] = request.form.get("log_channel", "")
-        save_settings(guild_id, settings)
-        flash("تم حفظ روم السجلات.")
-        return redirect(request.path)
-
-    options = '<option value="">اختر روم السجلات</option>'
-    for channel in guild.text_channels:
-        selected = "selected" if str(channel.id) == str(settings["log_channel"]) else ""
-        options += f'<option value="{channel.id}" {selected}>#{channel.name}</option>'
-
-    return page("السجلات", f"""
-      <div class="card">
-        <form method="post">
-          <input type="hidden" name="csrf" value="{csrf_token()}">
-          <label>روم السجلات</label>
-          <select name="log_channel">{options}</select>
-          <button>حفظ</button>
-        </form>
-      </div>
-    """)
-
-
-@app.route("/guild/<guild_id>/lockdown", methods=["GET", "POST"])
-@login_required
-def lockdown_page(guild_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
-
-    if not guild:
-        abort(503)
-
-    if request.method == "POST":
-        check_csrf()
-        enabled = request.form.get("enabled") == "yes"
-        future = asyncio.run_coroutine_threadsafe(
-            set_lockdown(guild, enabled),
-            bot.loop
-        )
-        try:
-            future.result(timeout=30)
-            settings = get_settings(guild_id)
-            settings["lockdown"] = enabled
-            save_settings(guild_id, settings)
-            flash("تم تنفيذ أمر القفل." if enabled else "تم تنفيذ أمر الفتح.")
-        except Exception as exc:
-            flash("تعذر تنفيذ الأمر: " + str(exc)[:150])
-        return redirect(request.path)
-
-    return page("قفل وفتح السيرفر", f"""
-      <div class="card">
-        <p>القفل يمنع الأعضاء العاديين من إرسال الرسائل في الرومات النصية.</p>
-        <form method="post">
-          <input type="hidden" name="csrf" value="{csrf_token()}">
-          <button name="enabled" value="yes">قفل الرومات</button>
-          <button class="secondary" name="enabled" value="no">فتح الرومات</button>
-        </form>
-      </div>
-    """)
-
-
-async def set_lockdown(guild, enabled):
-    for channel in guild.text_channels:
-        overwrite = channel.overwrites_for(guild.default_role)
-
-        if enabled:
-            overwrite.send_messages = False
-        else:
-            overwrite.send_messages = None
-
-        try:
-            await channel.set_permissions(
-                guild.default_role,
-                overwrite=overwrite,
-                reason="L7 Lockdown"
+        view = discord.ui.View(timeout=None)
+        view.add_item(
+            discord.ui.Button(
+                label=button_label[:80],
+                url=button_url
             )
-        except discord.Forbidden:
-            continue
+        )
 
-
-# =========================================================
-# AUTOREPLIES
-# =========================================================
-
-@app.route("/guild/<guild_id>/autoreplies", methods=["GET", "POST"])
-@login_required
-def autoreplies_page(guild_id):
-    require_guild(guild_id)
-    settings = get_settings(guild_id)
-
-    replies = settings.get("auto_replies", [])
-
-    if request.method == "POST":
-        check_csrf()
-        action = request.form.get("action")
-
-        if action == "add":
-            trigger = request.form.get("trigger", "").strip()
-            response = request.form.get("response", "").strip()
-
-            if trigger and response and len(replies) < 50:
-                replies.append({
-                    "trigger": trigger[:100],
-                    "response": response[:1500]
-                })
-
-        elif action == "delete":
-            try:
-                index = int(request.form.get("index", "-1"))
-                if 0 <= index < len(replies):
-                    replies.pop(index)
-            except ValueError:
-                pass
-
-        settings["auto_replies"] = replies
-        save_settings(guild_id, settings)
-        return redirect(request.path)
-
-    items = ""
-    for index, item in enumerate(replies):
-        items += f"""
-        <div class="card">
-          <b>{discord.utils.escape_markdown(item["trigger"])}</b>
-          <p>{discord.utils.escape_markdown(item["response"])}</p>
-          <form method="post">
-            <input type="hidden" name="csrf" value="{csrf_token()}">
-            <input type="hidden" name="action" value="delete">
-            <input type="hidden" name="index" value="{index}">
-            <button class="danger">حذف</button>
-          </form>
-        </div>
-        """
-
-    return page("الردود التلقائية", f"""
-      <div class="card">
-        <form method="post">
-          <input type="hidden" name="csrf" value="{csrf_token()}">
-          <input type="hidden" name="action" value="add">
-          <label>الكلمة أو العبارة</label>
-          <input name="trigger" required>
-          <label>الرد</label>
-          <textarea name="response" required></textarea>
-          <button>إضافة رد</button>
-        </form>
-      </div>
-      {items}
-    """)
+    await channel.send(
+        embed=embed,
+        view=view
+    )
 
 
 # =========================================================
@@ -1319,28 +2356,49 @@ class TicketPanel(discord.ui.View):
     @discord.ui.button(
         label="فتح تذكرة",
         style=discord.ButtonStyle.primary,
-        custom_id="l7:ticket:create"
+        emoji="🎫",
+        custom_id="l7_ticket_open"
     )
-    async def create_ticket(self, interaction, button):
+    async def open_ticket(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
         guild = interaction.guild
+
         if not guild:
             return
 
-        existing = discord.utils.get(
-            guild.text_channels,
-            name=f"ticket-{interaction.user.id}"
-        )
+        existing = None
+
+        with db() as con:
+            existing = con.execute(
+                "SELECT * FROM tickets WHERE guild_id=? "
+                "AND user_id=? AND status='open'",
+                (str(guild.id), str(interaction.user.id))
+            ).fetchone()
 
         if existing:
-            await interaction.response.send_message(
-                f"لديك تذكرة مفتوحة: {existing.mention}",
-                ephemeral=True
+            channel = guild.get_channel(
+                safe_int(existing["channel_id"])
             )
-            return
 
-        settings = get_settings(guild.id)
-        role_id = settings.get("support_role")
-        support_role = guild.get_role(int(role_id)) if role_id else None
+            if channel:
+                await interaction.response.send_message(
+                    f"لديك تذكرة مفتوحة: {channel.mention}",
+                    ephemeral=True
+                )
+                return
+
+        category_id = get_setting(
+            guild.id,
+            "ticket_category",
+            0
+        )
+
+        category = guild.get_channel(
+            safe_int(category_id)
+        ) if category_id else None
 
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(
@@ -1350,38 +2408,58 @@ class TicketPanel(discord.ui.View):
                 view_channel=True,
                 send_messages=True,
                 read_message_history=True
+            ),
+            guild.me: discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                manage_channels=True
             )
         }
 
-        if support_role:
-            overwrites[support_role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True
+        try:
+            channel = await guild.create_text_channel(
+                name=f"ticket-{interaction.user.name}"[:90],
+                category=category,
+                overwrites=overwrites
             )
 
-        channel = await guild.create_text_channel(
-            f"ticket-{interaction.user.id}",
-            overwrites=overwrites,
-            topic=f"L7 ticket owner: {interaction.user.id}"
-        )
+            with db() as con:
+                con.execute(
+                    "INSERT INTO tickets(guild_id,channel_id,user_id,status,created_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (
+                        str(guild.id),
+                        str(channel.id),
+                        str(interaction.user.id),
+                        "open",
+                        int(time.time())
+                    )
+                )
 
-        con = db()
-        con.execute("""
-            INSERT OR REPLACE INTO tickets(channel_id,guild_id,owner_id,status)
-            VALUES(?,?,?,'open')
-        """, (str(channel.id), str(guild.id), str(interaction.user.id)))
-        con.commit()
-        con.close()
+            embed = discord.Embed(
+                title="تذكرة دعم",
+                description=(
+                    f"أهلا {interaction.user.mention}\n"
+                    "اكتب تفاصيل طلبك وسيتم الرد عليك."
+                ),
+                color=0xD5B46A
+            )
 
-        await channel.send(
-            f"{interaction.user.mention} تم فتح تذكرتك.",
-            view=TicketCloseView()
-        )
-        await interaction.response.send_message(
-            f"تم فتح التذكرة: {channel.mention}",
-            ephemeral=True
-        )
+            await channel.send(
+                embed=embed,
+                view=TicketCloseView()
+            )
+
+            await interaction.response.send_message(
+                f"تم فتح تذكرتك: {channel.mention}",
+                ephemeral=True
+            )
+
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "البوت لا يملك صلاحية إنشاء الرومات",
+                ephemeral=True
+            )
 
 
 class TicketCloseView(discord.ui.View):
@@ -1391,491 +2469,292 @@ class TicketCloseView(discord.ui.View):
     @discord.ui.button(
         label="إغلاق التذكرة",
         style=discord.ButtonStyle.danger,
-        custom_id="l7:ticket:close"
+        emoji="🔒",
+        custom_id="l7_ticket_close"
     )
-    async def close_ticket(self, interaction, button):
-        con = db()
-        row = con.execute(
-            "SELECT * FROM tickets WHERE channel_id=?",
-            (str(interaction.channel_id),)
-        ).fetchone()
-        con.close()
+    async def close_ticket(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button
+    ):
+        if not interaction.guild:
+            return
+
+        with db() as con:
+            row = con.execute(
+                "SELECT * FROM tickets WHERE channel_id=? AND status='open'",
+                (str(interaction.channel_id),)
+            ).fetchone()
 
         if not row:
             await interaction.response.send_message(
-                "هذه ليست تذكرة مسجلة في L7.",
+                "هذه التذكرة غير مسجلة",
                 ephemeral=True
             )
             return
+
+        member = interaction.user
 
         if (
-            str(interaction.user.id) != row["owner_id"]
-            and not interaction.user.guild_permissions.manage_channels
+            safe_int(row["user_id"]) != member.id
+            and not member.guild_permissions.manage_channels
         ):
             await interaction.response.send_message(
-                "ليس لديك صلاحية إغلاق هذه التذكرة.",
+                "لا يمكنك إغلاق هذه التذكرة",
                 ephemeral=True
             )
             return
 
-        await interaction.response.send_message("سيتم إغلاق التذكرة.")
-        con = db()
-        con.execute(
-            "UPDATE tickets SET status='closed' WHERE channel_id=?",
-            (str(interaction.channel_id),)
+        with db() as con:
+            con.execute(
+                "UPDATE tickets SET status='closed' WHERE channel_id=?",
+                (str(interaction.channel_id),)
+            )
+
+        await interaction.response.send_message(
+            "سيتم إغلاق التذكرة",
+            ephemeral=True
         )
-        con.commit()
-        con.close()
 
-        await interaction.channel.delete(reason="L7 ticket closed")
+        await interaction.channel.delete(
+            reason="Ticket closed"
+        )
 
 
-@app.route("/guild/<guild_id>/tickets", methods=["GET", "POST"])
+@app.route("/tickets", methods=["GET", "POST"])
 @login_required
-def tickets_page(guild_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
-
-    if not guild:
-        abort(503)
-
-    settings = get_settings(guild_id)
+@guild_access_required
+def tickets_page():
+    gid = current_guild_id()
+    guild = get_selected_guild()
 
     if request.method == "POST":
         check_csrf()
-        settings["ticket_channel"] = request.form.get("ticket_channel", "")
-        settings["support_role"] = request.form.get("support_role", "")
-        save_settings(guild_id, settings)
 
-        channel_id = settings["ticket_channel"]
-        channel = guild.get_channel(int(channel_id)) if channel_id else None
+        channel_id = safe_int(
+            request.form.get("channel_id")
+        )
 
-        if channel:
-            future = asyncio.run_coroutine_threadsafe(
-                channel.send(
-                    "للحصول على المساعدة اضغط الزر:",
-                    view=TicketPanel()
-                ),
-                bot.loop
-            )
-            try:
-                future.result(timeout=20)
-                flash("تم إرسال لوحة التذاكر.")
-            except Exception as exc:
-                flash("تعذر إرسال لوحة التذاكر: " + str(exc)[:100])
+        category_id = safe_int(
+            request.form.get("category_id")
+        )
 
-        return redirect(request.path)
+        if not guild or not guild.get_channel(channel_id):
+            flash("اختر روم صحيح", "error")
+            return redirect(url_for("tickets_page"))
 
-    channel_options_html = '<option value="">اختر روم</option>'
-    for c in guild.text_channels:
-        selected = "selected" if str(c.id) == str(settings["ticket_channel"]) else ""
-        channel_options_html += f'<option value="{c.id}" {selected}>#{c.name}</option>'
+        category = guild.get_channel(category_id) if category_id else None
 
-    role_options_html = '<option value="">بدون رتبة دعم</option>'
-    for r in guild.roles:
-        if not r.is_default() and not r.managed:
-            selected = "selected" if str(r.id) == str(settings["support_role"]) else ""
-            role_options_html += f'<option value="{r.id}" {selected}>{r.name}</option>'
+        if category_id and not isinstance(
+            category,
+            discord.CategoryChannel
+        ):
+            flash("التصنيف غير صحيح", "error")
+            return redirect(url_for("tickets_page"))
 
-    return page("التذاكر", f"""
-      <div class="card">
-        <form method="post">
-          <input type="hidden" name="csrf" value="{csrf_token()}">
-          <label>روم لوحة التذاكر</label>
-          <select name="ticket_channel">{channel_options_html}</select>
-          <label>رتبة فريق الدعم</label>
-          <select name="support_role">{role_options_html}</select>
-          <button>حفظ وإرسال لوحة التذاكر</button>
-        </form>
-      </div>
-    """)
-
-
-# =========================================================
-# VERIFICATION
-# =========================================================
-
-class VerifyView(discord.ui.View):
-    def __init__(self, role_id):
-        super().__init__(timeout=None)
-        self.role_id = int(role_id)
-
-    @discord.ui.button(
-        label="تحقق من نفسك",
-        style=discord.ButtonStyle.success,
-        custom_id="l7:verify:button"
-    )
-    async def verify(self, interaction, button):
-        role = interaction.guild.get_role(self.role_id)
-
-        if not role:
-            await interaction.response.send_message(
-                "رتبة التحقق غير موجودة.",
-                ephemeral=True
-            )
-            return
+        set_setting(gid, "ticket_category", category_id)
 
         try:
-            await interaction.user.add_roles(role, reason="L7 verification")
-            await interaction.response.send_message(
-                "تم التحقق بنجاح.",
-                ephemeral=True
-            )
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                "البوت لا يملك صلاحية إعطاء هذه الرتبة.",
-                ephemeral=True
+            run_discord(
+                send_ticket_panel(gid, channel_id)
             )
 
+            flash("تم إرسال لوحة التذاكر", "success")
 
-@app.route("/guild/<guild_id>/verification", methods=["GET", "POST"])
-@login_required
-def verification_page(guild_id):
-    require_guild(guild_id)
-    guild = get_guild(guild_id)
+        except Exception as error:
+            flash("تعذر إرسال اللوحة: " + str(error), "error")
+
+        return redirect(url_for("tickets_page"))
+
+    body = page_content(
+        "التذاكر",
+        "أنشئ لوحة تذاكر داخل السيرفر",
+        f"""
+        <div class="card">
+            <form method="POST">
+                <input type="hidden" name="csrf" value="{csrf_token()}">
+                <label>روم لوحة التذاكر</label>
+                <select name="channel_id">
+                    {channel_choices(guild)}
+                </select>
+
+                <label>رقم التصنيف (اختياري)</label>
+                <input name="category_id" type="number"
+                    placeholder="ID التصنيف">
+
+                <button class="btn full">إرسال لوحة التذاكر</button>
+            </form>
+        </div>
+        """
+    )
+
+    return render_page("التذاكر", body)
+
+
+async def send_ticket_panel(guild_id, channel_id):
+    guild = bot.get_guild(guild_id)
 
     if not guild:
-        abort(503)
+        raise RuntimeError("السيرفر غير موجود")
 
-    settings = get_settings(guild_id)
+    channel = guild.get_channel(channel_id)
 
-    if request.method == "POST":
-        check_csrf()
-        settings["verification_channel"] = request.form.get("channel", "")
-        settings["verification_role"] = request.form.get("role", "")
-        save_settings(guild_id, settings)
+    if not channel:
+        raise RuntimeError("الروم غير موجود")
 
-        channel = guild.get_channel(
-            int(settings["verification_channel"] or 0)
-        )
-        role_id = settings["verification_role"]
+    embed = discord.Embed(
+        title="الدعم الفني",
+        description="اضغط الزر بالأسفل لفتح تذكرة جديدة.",
+        color=0xD5B46A
+    )
 
-        if channel and role_id:
-            future = asyncio.run_coroutine_threadsafe(
-                channel.send(
-                    "اضغط الزر لإكمال التحقق:",
-                    view=VerifyView(role_id)
-                ),
-                bot.loop
+    message = await channel.send(
+        embed=embed,
+        view=TicketPanel()
+    )
+
+    with db() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO ticket_panels(guild_id,channel_id,message_id) "
+            "VALUES(?,?,?)",
+            (
+                str(guild_id),
+                str(channel_id),
+                str(message.id)
             )
-            try:
-                future.result(timeout=20)
-                flash("تم إرسال رسالة التحقق.")
-            except Exception as exc:
-                flash("تعذر إرسال الرسالة: " + str(exc)[:100])
-
-        return redirect(request.path)
-
-    channels = '<option value="">اختر روم</option>'
-    for c in guild.text_channels:
-        channels += f'<option value="{c.id}">#{c.name}</option>'
-
-    roles = '<option value="">اختر رتبة التحقق</option>'
-    for r in guild.roles:
-        if not r.is_default() and not r.managed:
-            roles += f'<option value="{r.id}">{r.name}</option>'
-
-    return page("التحقق", f"""
-      <div class="card">
-        <form method="post">
-          <input type="hidden" name="csrf" value="{csrf_token()}">
-          <label>روم التحقق</label>
-          <select name="channel">{channels}</select>
-          <label>الرتبة التي يحصل عليها العضو</label>
-          <select name="role">{roles}</select>
-          <button>حفظ وإرسال رسالة التحقق</button>
-        </form>
-      </div>
-    """)
+        )
 
 
 # =========================================================
-# MODERATION SLASH COMMANDS
+# MEMBER EVENTS
 # =========================================================
-
-def moderator_check(interaction):
-    return (
-        interaction.guild is not None
-        and interaction.user.guild_permissions.manage_messages
-    )
-
-
-@bot.tree.command(name="warn", description="تحذير عضو")
-@app_commands.describe(member="العضو", reason="سبب التحذير")
-async def warn_command(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    reason: str
-):
-    if not moderator_check(interaction):
-        await interaction.response.send_message(
-            "تحتاج صلاحية إدارة الرسائل.",
-            ephemeral=True
-        )
-        return
-
-    con = db()
-    con.execute("""
-        INSERT INTO warnings(guild_id,user_id,moderator_id,reason,created_at)
-        VALUES(?,?,?,?,?)
-    """, (
-        str(interaction.guild_id),
-        str(member.id),
-        str(interaction.user.id),
-        reason[:1000],
-        int(time.time())
-    ))
-    con.commit()
-    con.close()
-
-    await interaction.response.send_message(
-        f"تم تحذير {member.mention}. السبب: {reason}"
-    )
-    await send_log(
-        interaction.guild,
-        f"تحذير {member.mention} بواسطة {interaction.user.mention}: {reason}"
-    )
-
-
-@bot.tree.command(name="clear", description="حذف عدد من الرسائل")
-@app_commands.describe(amount="عدد الرسائل من 1 إلى 100")
-async def clear_command(
-    interaction: discord.Interaction,
-    amount: app_commands.Range[int, 1, 100]
-):
-    if not interaction.user.guild_permissions.manage_messages:
-        await interaction.response.send_message(
-            "ليس لديك صلاحية.",
-            ephemeral=True
-        )
-        return
-
-    if not interaction.channel.permissions_for(
-        interaction.guild.me
-    ).manage_messages:
-        await interaction.response.send_message(
-            "البوت يحتاج صلاحية إدارة الرسائل.",
-            ephemeral=True
-        )
-        return
-
-    await interaction.response.defer(ephemeral=True)
-    deleted = await interaction.channel.purge(limit=amount)
-    await interaction.followup.send(
-        f"تم حذف {len(deleted)} رسالة.",
-        ephemeral=True
-    )
-
-
-@bot.tree.command(name="kick", description="طرد عضو")
-async def kick_command(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    reason: str = "No reason"
-):
-    if not interaction.user.guild_permissions.kick_members:
-        await interaction.response.send_message(
-            "ليس لديك صلاحية.",
-            ephemeral=True
-        )
-        return
-
-    if member.top_role >= interaction.user.top_role:
-        await interaction.response.send_message(
-            "لا يمكنك معاقبة عضو رتبته مساوية أو أعلى من رتبتك.",
-            ephemeral=True
-        )
-        return
-
-    if member.top_role >= interaction.guild.me.top_role:
-        await interaction.response.send_message(
-            "رتبة العضو أعلى من رتبة البوت.",
-            ephemeral=True
-        )
-        return
-
-    await member.kick(reason=reason)
-    await interaction.response.send_message(
-        f"تم طرد {member.mention}."
-    )
-
-
-@bot.tree.command(name="ban", description="حظر عضو")
-async def ban_command(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    reason: str = "No reason"
-):
-    if not interaction.user.guild_permissions.ban_members:
-        await interaction.response.send_message(
-            "ليس لديك صلاحية.",
-            ephemeral=True
-        )
-        return
-
-    if member.top_role >= interaction.user.top_role:
-        await interaction.response.send_message(
-            "لا يمكنك معاقبة عضو رتبته مساوية أو أعلى من رتبتك.",
-            ephemeral=True
-        )
-        return
-
-    if member.top_role >= interaction.guild.me.top_role:
-        await interaction.response.send_message(
-            "رتبة العضو أعلى من رتبة البوت.",
-            ephemeral=True
-        )
-        return
-
-    await member.ban(reason=reason)
-    await interaction.response.send_message(
-        f"تم حظر {member.mention}."
-    )
-
-
-@bot.tree.command(name="timeout", description="إعطاء عضو مهلة")
-@app_commands.describe(minutes="المدة بالدقائق من 1 إلى 10080")
-async def timeout_command(
-    interaction: discord.Interaction,
-    member: discord.Member,
-    minutes: app_commands.Range[int, 1, 10080],
-    reason: str = "No reason"
-):
-    if not interaction.user.guild_permissions.moderate_members:
-        await interaction.response.send_message(
-            "ليس لديك صلاحية.",
-            ephemeral=True
-        )
-        return
-
-    if member.top_role >= interaction.user.top_role:
-        await interaction.response.send_message(
-            "رتبة العضو مساوية أو أعلى من رتبتك.",
-            ephemeral=True
-        )
-        return
-
-    if member.top_role >= interaction.guild.me.top_role:
-        await interaction.response.send_message(
-            "رتبة العضو أعلى من رتبة البوت.",
-            ephemeral=True
-        )
-        return
-
-    from datetime import timedelta
-    await member.timeout(
-        timedelta(minutes=minutes),
-        reason=reason
-    )
-    await interaction.response.send_message(
-        f"تم إعطاء {member.mention} مهلة لمدة {minutes} دقيقة."
-    )
-
-
-# =========================================================
-# EVENTS
-# =========================================================
-
-@bot.event
-async def on_ready():
-    print(f"L7 connected as {bot.user}")
-
-    if not bot.loop_ready:
-        bot.add_view(TicketPanel())
-        bot.add_view(TicketCloseView())
-        bot.loop_ready = True
-
-    try:
-        synced = await bot.tree.sync()
-        print(f"Synced {len(synced)} slash commands.")
-    except Exception as exc:
-        print("Slash sync error:", exc)
-
 
 @bot.event
 async def on_member_join(member):
-    settings = get_settings(member.guild.id)
+    guild = member.guild
+    gid = guild.id
 
-    # Autorole
-    role_id = settings.get("autorole")
-    if role_id:
-        role = member.guild.get_role(int(role_id))
-        if role:
-            try:
-                await member.add_roles(role, reason="L7 Autorole")
-            except discord.Forbidden:
-                pass
+    autorole_id = safe_int(
+        get_setting(gid, "autorole_id", 0)
+    )
 
-    # Welcome
-    if settings.get("welcome_enabled"):
-        channel_id = settings.get("welcome_channel")
-        channel = member.guild.get_channel(int(channel_id or 0))
+    role = guild.get_role(autorole_id) if autorole_id else None
+
+    if role:
+        try:
+            await member.add_roles(
+                role,
+                reason="L7 autorole"
+            )
+        except discord.HTTPException:
+            pass
+
+    if get_setting(gid, "welcome_enabled", False):
+        channel_id = safe_int(
+            get_setting(gid, "welcome_channel", 0)
+        )
+
+        channel = guild.get_channel(channel_id)
 
         if channel:
-            message = settings.get("welcome_message", "Welcome {user}")
-            message = (
-                message.replace("{user}", member.mention)
-                .replace("{server}", member.guild.name)
+            text = get_setting(
+                gid,
+                "welcome_text",
+                "حياك الله {user} في سيرفر {server}"
+            )
+
+            text = (
+                str(text)
+                .replace("{user}", member.display_name)
+                .replace("{mention}", member.mention)
+                .replace("{server}", guild.name)
+            )
+
+            image = get_setting(
+                gid,
+                "welcome_image",
+                ""
             )
 
             embed = discord.Embed(
-                description=message,
-                color=discord.Color.gold()
+                description=text,
+                color=0xD5B46A
             )
 
-            image = settings.get("welcome_image")
             if image:
-                embed.set_image(url=image)
+                if image.startswith("http"):
+                    embed.set_image(url=image)
+                elif image.startswith("/uploads/"):
+                    local_file = UPLOAD_DIR / image.split("/")[-1]
 
-            embed.set_thumbnail(url=member.display_avatar.url)
+                    if local_file.exists():
+                        try:
+                            file = discord.File(
+                                local_file,
+                                filename=local_file.name
+                            )
+                            embed.set_image(
+                                url="attachment://" + local_file.name
+                            )
+                            await channel.send(
+                                embed=embed,
+                                file=file
+                            )
+                            return
+                        except Exception:
+                            pass
 
-            try:
-                await channel.send(embed=embed)
-            except discord.HTTPException:
-                pass
+            await channel.send(embed=embed)
 
-    # Anti-raid: alert only; no mass kick
-    if settings.get("anti_raid"):
-        now = time.time()
-        queue = raid_cache[member.guild.id]
-        queue.append(now)
-
-        while queue and now - queue[0] > 20:
-            queue.popleft()
-
-        if len(queue) >= 8:
-            last = last_alert.get(("raid", member.guild.id), 0)
-            if now - last > 60:
-                last_alert[("raid", member.guild.id)] = now
-                await send_log(
-                    member.guild,
-                    "تنبيه Anti-Raid: انضم عدد كبير من الأعضاء خلال فترة قصيرة."
-                )
+    await send_log(
+        guild,
+        "عضو جديد",
+        f"{member.mention} انضم إلى السيرفر",
+        0x48B68B
+    )
 
 
 @bot.event
 async def on_member_remove(member):
-    settings = get_settings(member.guild.id)
+    gid = member.guild.id
 
-    if settings.get("leave_enabled"):
-        channel_id = settings.get("leave_channel")
-        channel = member.guild.get_channel(int(channel_id or 0))
+    if get_setting(gid, "leave_enabled", False):
+        channel_id = safe_int(
+            get_setting(gid, "leave_channel", 0)
+        )
+
+        channel = member.guild.get_channel(channel_id)
 
         if channel:
-            message = settings.get("leave_message", "{user} left.")
-            message = (
-                message.replace("{user}", member.name)
-                .replace("{server}", member.guild.name)
+            text = get_setting(
+                gid,
+                "leave_text",
+                "غادر {user} السيرفر"
             )
-            try:
-                await channel.send(message)
-            except discord.HTTPException:
-                pass
+
+            text = (
+                str(text)
+                .replace("{user}", member.display_name)
+                .replace("{server}", member.guild.name)
+                .replace("{mention}", member.mention)
+            )
+
+            await channel.send(text[:1800])
 
     await send_log(
         member.guild,
-        f"غادر العضو: {member} ({member.id})"
+        "عضو غادر",
+        f"{member} غادر السيرفر",
+        0xE15E69
     )
+
+
+# =========================================================
+# MESSAGE SYSTEMS
+# =========================================================
+
+recent_messages = {}
+recent_joins = {}
 
 
 @bot.event
@@ -1883,150 +2762,593 @@ async def on_message(message):
     if message.author.bot or not message.guild:
         return
 
-    settings = get_settings(message.guild.id)
-    member = message.author
-
-    if not isinstance(member, discord.Member):
-        return
+    gid = message.guild.id
 
     # Auto replies
-    for item in settings.get("auto_replies", []):
-        if item["trigger"].lower() in message.content.lower():
+    replies = get_setting(gid, "auto_replies", {})
+
+    content_lower = message.content.lower()
+
+    for trigger, response in replies.items():
+        if trigger.lower() in content_lower:
             try:
-                await message.channel.send(item["response"])
+                await message.reply(
+                    str(response)[:1800],
+                    mention_author=False
+                )
             except discord.HTTPException:
                 pass
+
             break
 
-    # Auto moderation
-    if settings.get("automod"):
-        if member.guild_permissions.manage_messages:
-            await bot.process_commands(message)
-            return
+    # Blocked words
+    blocked_words = get_setting(
+        gid,
+        "blocked_words",
+        []
+    )
 
-        content = message.content.lower()
-        blocked = settings.get("blocked_words", [])
+    if any(
+        word.lower() in content_lower
+        for word in blocked_words
+        if word
+    ):
+        try:
+            await message.delete()
+        except discord.HTTPException:
+            pass
 
-        matched = any(word and word in content for word in blocked)
-        has_link = (
-            "http://" in content or "https://" in content
-        )
+        return
 
-        if matched or (settings.get("block_links") and has_link):
+    # Anti links
+    if get_setting(gid, "anti_links", False):
+        if re.search(
+            r"https?://|discord\.gg/",
+            message.content,
+            re.IGNORECASE
+        ):
             try:
                 await message.delete()
                 await message.channel.send(
-                    f"{member.mention} تم حذف رسالتك لمخالفة قواعد السيرفر.",
+                    f"{message.author.mention} الروابط غير مسموحة",
                     delete_after=5
                 )
             except discord.HTTPException:
                 pass
 
-            await send_log(
-                message.guild,
-                f"AutoMod حذف رسالة من {member.mention} في {message.channel.mention}"
-            )
             return
 
-    # Anti-spam: repeated messages, bounded timeout
-    if settings.get("anti_spam"):
-        if not member.guild_permissions.manage_messages:
-            queue = spam_cache[(message.guild.id, member.id)]
-            now = time.time()
-            queue.append((now, message.content))
+    # Anti mass mentions
+    if get_setting(gid, "anti_mass_mentions", False):
+        if message.mention_everyone or len(message.mentions) >= 5:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
 
-            recent = [
-                item for item in queue
-                if now - item[0] <= 8
-            ]
+            return
 
-            repeated = (
-                len(recent) >= 5
-                and len({item[1] for item in recent}) <= 2
-            )
+    # Anti spam
+    if get_setting(gid, "anti_spam", False):
+        key = (gid, message.author.id)
+        now = time.time()
 
-            if repeated:
-                try:
-                    await message.delete()
-                    from datetime import timedelta
-                    await member.timeout(
-                        timedelta(seconds=60),
-                        reason="L7 Anti-Spam"
-                    )
-                    await send_log(
-                        message.guild,
-                        f"Anti-Spam: تم إعطاء مهلة قصيرة لـ {member.mention}"
-                    )
-                except discord.Forbidden:
-                    await send_log(
-                        message.guild,
-                        "Anti-Spam اكتشف سبامًا لكن صلاحيات البوت لا تكفي لاتخاذ الإجراء."
-                    )
-                return
+        previous = recent_messages.get(key, [])
+
+        previous = [
+            timestamp
+            for timestamp in previous
+            if now - timestamp < 7
+        ]
+
+        previous.append(now)
+        recent_messages[key] = previous
+
+        if len(previous) >= 6:
+            try:
+                await message.delete()
+            except discord.HTTPException:
+                pass
+
+            recent_messages[key] = []
+
+            try:
+                await message.channel.send(
+                    f"{message.author.mention} خفف الرسائل المتكررة",
+                    delete_after=5
+                )
+            except discord.HTTPException:
+                pass
+
+            return
 
     await bot.process_commands(message)
 
 
 @bot.event
 async def on_message_delete(message):
-    if message.guild and not message.author.bot:
-        await send_log(
-            message.guild,
-            f"حذف رسالة من {message.author.mention} في {message.channel.mention}"
-        )
+    if not message.guild:
+        return
+
+    author = getattr(message, "author", None)
+
+    author_text = (
+        author.mention
+        if author else "مستخدم غير معروف"
+    )
+
+    content = getattr(message, "content", "") or "محتوى غير متاح"
+
+    await send_log(
+        message.guild,
+        "حذف رسالة",
+        f"الكاتب: {author_text}\nالمحتوى: {content[:1500]}",
+        0xE15E69
+    )
 
 
 @bot.event
 async def on_message_edit(before, after):
+    if not after.guild:
+        return
+
+    if before.content == after.content:
+        return
+
+    await send_log(
+        after.guild,
+        "تعديل رسالة",
+        (
+            f"العضو: {after.author.mention}\n"
+            f"قبل: {before.content[:700]}\n"
+            f"بعد: {after.content[:700]}"
+        ),
+        0xD5B46A
+    )
+
+
+# =========================================================
+# ANTI RAID ALERTS
+# =========================================================
+
+@bot.event
+async def on_member_join(member):
+    gid = member.guild.id
+
+    now = time.time()
+    joins = recent_joins.get(gid, [])
+
+    joins = [
+        timestamp
+        for timestamp in joins
+        if now - timestamp < 20
+    ]
+
+    joins.append(now)
+    recent_joins[gid] = joins
+
     if (
-        before.guild and not before.author.bot
-        and before.content != after.content
+        get_setting(gid, "anti_raid", False)
+        and len(joins) >= 8
     ):
         await send_log(
-            before.guild,
-            f"تم تعديل رسالة من {before.author.mention} في {before.channel.mention}"
+            member.guild,
+            "تنبيه دخول جماعي",
+            "تم رصد دخول عدد كبير من الأعضاء خلال فترة قصيرة.",
+            0xE15E69
         )
 
+        recent_joins[gid] = []
+
+    # Continue with normal join actions
+    autorole_id = safe_int(
+        get_setting(gid, "autorole_id", 0)
+    )
+
+    role = member.guild.get_role(autorole_id) if autorole_id else None
+
+    if role:
+        try:
+            await member.add_roles(role, reason="L7 autorole")
+        except discord.HTTPException:
+            pass
+
+    if get_setting(gid, "welcome_enabled", False):
+        channel_id = safe_int(
+            get_setting(gid, "welcome_channel", 0)
+        )
+
+        channel = member.guild.get_channel(channel_id)
+
+        if channel:
+            text = get_setting(
+                gid,
+                "welcome_text",
+                "حياك الله {user} في سيرفر {server}"
+            )
+
+            text = (
+                str(text)
+                .replace("{user}", member.display_name)
+                .replace("{mention}", member.mention)
+                .replace("{server}", member.guild.name)
+            )
+
+            image = get_setting(gid, "welcome_image", "")
+
+            embed = discord.Embed(
+                description=text,
+                color=0xD5B46A
+            )
+
+            if image.startswith("http"):
+                embed.set_image(url=image)
+
+            await channel.send(embed=embed)
+
+    await send_log(
+        member.guild,
+        "عضو جديد",
+        f"{member.mention} انضم إلى السيرفر",
+        0x48B68B
+    )
+
+
+# =========================================================
+# CHANNEL / ROLE DELETE ALERTS
+# =========================================================
 
 @bot.event
 async def on_guild_channel_delete(channel):
-    settings = get_settings(channel.guild.id)
-
-    if settings.get("anti_nuke"):
+    if get_setting(
+        channel.guild.id,
+        "anti_nuke_alerts",
+        False
+    ):
         await send_log(
             channel.guild,
-            f"تنبيه Anti-Nuke: تم حذف روم {channel.name}. راجع سجل التدقيق."
+            "تنبيه حذف روم",
+            f"تم حذف الروم: {channel.name}",
+            0xE15E69
         )
 
 
 @bot.event
 async def on_guild_role_delete(role):
-    settings = get_settings(role.guild.id)
-
-    if settings.get("anti_nuke"):
+    if get_setting(
+        role.guild.id,
+        "anti_nuke_alerts",
+        False
+    ):
         await send_log(
             role.guild,
-            f"تنبيه Anti-Nuke: تم حذف رتبة {role.name}. راجع سجل التدقيق."
+            "تنبيه حذف رتبة",
+            f"تم حذف الرتبة: {role.name}",
+            0xE15E69
         )
 
 
 # =========================================================
-# FLASK START + BOT START
+# SLASH COMMANDS
 # =========================================================
 
-def run_flask():
+@bot.tree.command(
+    name="warn",
+    description="تحذير عضو"
+)
+@app_commands.describe(
+    member="العضو",
+    reason="السبب"
+)
+@app_commands.checks.has_permissions(moderate_members=True)
+async def warn(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str = "بدون سبب"
+):
+    if member.bot:
+        await interaction.response.send_message(
+            "لا يمكن تحذير البوتات",
+            ephemeral=True
+        )
+        return
+
+    with db() as con:
+        con.execute(
+            "INSERT INTO warnings(guild_id,user_id,moderator_id,reason,created_at) "
+            "VALUES(?,?,?,?,?)",
+            (
+                str(interaction.guild_id),
+                str(member.id),
+                str(interaction.user.id),
+                reason[:500],
+                int(time.time())
+            )
+        )
+
+    await interaction.response.send_message(
+        f"تم تحذير {member.mention}\nالسبب: {reason[:500]}"
+    )
+
+    await send_log(
+        interaction.guild,
+        "تحذير عضو",
+        f"العضو: {member.mention}\nالمشرف: {interaction.user.mention}\nالسبب: {reason}"
+    )
+
+
+@bot.tree.command(
+    name="clear",
+    description="حذف عدد من الرسائل"
+)
+@app_commands.describe(amount="عدد الرسائل")
+@app_commands.checks.has_permissions(manage_messages=True)
+async def clear(
+    interaction: discord.Interaction,
+    amount: app_commands.Range[int, 1, 100]
+):
+    await interaction.response.defer(ephemeral=True)
+
+    deleted = await interaction.channel.purge(
+        limit=amount
+    )
+
+    await interaction.followup.send(
+        f"تم حذف {len(deleted)} رسالة",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(
+    name="kick",
+    description="طرد عضو"
+)
+@app_commands.describe(
+    member="العضو",
+    reason="السبب"
+)
+@app_commands.checks.has_permissions(kick_members=True)
+async def kick(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str = "بدون سبب"
+):
+    if member.top_role >= interaction.user.top_role:
+        await interaction.response.send_message(
+            "لا يمكنك طرد عضو رتبته أعلى أو مساوية لرتبتك",
+            ephemeral=True
+        )
+        return
+
+    if member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message(
+            "رتبة العضو أعلى من رتبة البوت",
+            ephemeral=True
+        )
+        return
+
+    await member.kick(reason=reason[:500])
+
+    await interaction.response.send_message(
+        f"تم طرد {member}"
+    )
+
+
+@bot.tree.command(
+    name="ban",
+    description="حظر عضو"
+)
+@app_commands.describe(
+    member="العضو",
+    reason="السبب"
+)
+@app_commands.checks.has_permissions(ban_members=True)
+async def ban(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    reason: str = "بدون سبب"
+):
+    if member.top_role >= interaction.user.top_role:
+        await interaction.response.send_message(
+            "لا يمكنك حظر عضو رتبته أعلى أو مساوية لرتبتك",
+            ephemeral=True
+        )
+        return
+
+    if member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message(
+            "رتبة العضو أعلى من رتبة البوت",
+            ephemeral=True
+        )
+        return
+
+    await member.ban(reason=reason[:500])
+
+    await interaction.response.send_message(
+        f"تم حظر {member}"
+    )
+
+
+@bot.tree.command(
+    name="timeout",
+    description="إعطاء عضو مهلة"
+)
+@app_commands.describe(
+    member="العضو",
+    minutes="المدة بالدقائق",
+    reason="السبب"
+)
+@app_commands.checks.has_permissions(moderate_members=True)
+async def timeout(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    minutes: app_commands.Range[int, 1, 40320],
+    reason: str = "بدون سبب"
+):
+    if member.top_role >= interaction.user.top_role:
+        await interaction.response.send_message(
+            "لا يمكنك معاقبة عضو رتبته أعلى أو مساوية لرتبتك",
+            ephemeral=True
+        )
+        return
+
+    if member.top_role >= interaction.guild.me.top_role:
+        await interaction.response.send_message(
+            "رتبة العضو أعلى من رتبة البوت",
+            ephemeral=True
+        )
+        return
+
+    duration = discord.utils.utcnow() + discord.timedelta(
+        minutes=minutes
+    )
+
+    await member.timeout(
+        duration,
+        reason=reason[:500]
+    )
+
+    await interaction.response.send_message(
+        f"تم إعطاء {member.mention} مهلة لمدة {minutes} دقيقة"
+    )
+
+
+@bot.tree.command(
+    name="verify-panel",
+    description="إرسال لوحة التحقق"
+)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def verify_panel(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="التحقق من العضوية",
+        description="اضغط الزر بالأسفل للحصول على رتبة العضو.",
+        color=0xD5B46A
+    )
+
+    await interaction.channel.send(
+        embed=embed,
+        view=VerifyView()
+    )
+
+    await interaction.response.send_message(
+        "تم إرسال لوحة التحقق",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(
+    name="ticket-panel",
+    description="إرسال لوحة التذاكر"
+)
+@app_commands.checks.has_permissions(manage_guild=True)
+async def ticket_panel_command(
+    interaction: discord.Interaction
+):
+    embed = discord.Embed(
+        title="الدعم الفني",
+        description="اضغط الزر بالأسفل لفتح تذكرة.",
+        color=0xD5B46A
+    )
+
+    await interaction.channel.send(
+        embed=embed,
+        view=TicketPanel()
+    )
+
+    await interaction.response.send_message(
+        "تم إرسال لوحة التذاكر",
+        ephemeral=True
+    )
+
+
+# =========================================================
+# COMMAND ERROR HANDLING
+# =========================================================
+
+@bot.tree.error
+async def on_app_command_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError
+):
+    if isinstance(
+        error,
+        app_commands.MissingPermissions
+    ):
+        message = "لا تملك الصلاحيات اللازمة لهذا الأمر"
+
+    elif isinstance(
+        error,
+        app_commands.CommandOnCooldown
+    ):
+        message = "انتظر قليلا قبل استخدام الأمر مرة أخرى"
+
+    elif isinstance(
+        error,
+        app_commands.CheckFailure
+    ):
+        message = "لا يمكنك استخدام هذا الأمر"
+
+    else:
+        print("Slash command error:", repr(error))
+        message = "حدث خطأ أثناء تنفيذ الأمر"
+
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                message,
+                ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                message,
+                ephemeral=True
+            )
+    except discord.HTTPException:
+        pass
+
+
+# =========================================================
+# UPLOAD ROUTE
+# =========================================================
+
+@app.route("/uploads/<path:filename>")
+def uploaded_file(filename):
+    from flask import send_from_directory
+
+    safe_name = secure_filename(filename)
+
+    if safe_name != filename:
+        abort(404)
+
+    return send_from_directory(
+        UPLOAD_DIR,
+        safe_name
+    )
+
+
+# =========================================================
+# HEALTH CHECK
+# =========================================================
+
+@app.route("/health")
+def health():
+    return {
+        "app": "L7",
+        "status": "online",
+        "discord": bot_ready.is_set()
+    }
+
+
+# =========================================================
+# START FLASK
+# =========================================================
+
+if __name__ == "__main__":
+    print("Starting L7 dashboard...")
+
     app.run(
         host="0.0.0.0",
         port=PORT,
         debug=False,
-        use_reloader=False
+        threaded=True
     )
-
-
-if __name__ == "__main__":
-    threading.Thread(
-        target=run_flask,
-        daemon=True
-    ).start()
-
-    bot.run(TOKEN)
