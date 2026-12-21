@@ -2261,6 +2261,7 @@ def embed_send(embed_id):
     return render_page("إرسال الإيمبد", body)
 
 
+
 async def send_saved_embed(guild_id, embed_id, channel_id):
     guild = bot.get_guild(guild_id)
 
@@ -2342,7 +2343,7 @@ async def send_saved_embed(guild_id, embed_id, channel_id):
     await channel.send(
         embed=embed,
         view=view
-    )
+    
 
 
 # =========================================================
