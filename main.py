@@ -3306,6 +3306,27 @@ async def on_app_command_error(
     except discord.HTTPException:
         pass
 
+# =========================================================
+# INSTALL BOT
+# =========================================================
+
+@app.route("/install")
+def install():
+    if not CLIENT_ID:
+        return "DISCORD_CLIENT_ID غير مضبوط في إعدادات FadeHost", 500
+
+    params = {
+        "client_id": CLIENT_ID,
+        "scope": "bot applications.commands",
+        "permissions": "0"
+    }
+
+    invite_url = (
+        "https://discord.com/oauth2/authorize?"
+        + urlencode(params)
+    )
+
+    return redirect(invite_url)
 
 # =========================================================
 # UPLOAD ROUTE
