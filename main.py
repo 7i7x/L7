@@ -687,35 +687,42 @@ def embed_form(guild, data=None, embed_id=None):
       </div>
     </div>
 
-    <script>
-    const fields = ["title","description","color","footer","image_url"];
-    function updatePreview(){
-      document.getElementById("p-title").textContent =
-        document.querySelector('[name=title]').value;
-      document.getElementById("p-description").textContent =
-        document.querySelector('[name=description]').value;
-      document.getElementById("p-footer").textContent =
-        document.querySelector('[name=footer]').value;
+ <script>
+const fields = ["title","description","color","footer","image_url"];
 
-      const color = document.querySelector('[name=color]').value;
-      if(/^#[0-9a-fA-F]{{6}}$/.test(color)){
-        document.getElementById("preview").style.borderColor = color;
-      }
+function updatePreview() {{
+  document.getElementById("p-title").textContent =
+    document.querySelector('[name=title]').value;
 
-      const url = document.querySelector('[name=image_url]').value;
-      const image = document.getElementById("p-image");
-      if(url){
-        image.src = url;
-        image.style.display = "block";
-      }else{
-        image.style.display = "none";
-      }
-    }
-    fields.forEach(n => {
-      document.querySelector('[name='+n+']').addEventListener('input',updatePreview);
-    });
-    updatePreview();
-    </script>
+  document.getElementById("p-description").textContent =
+    document.querySelector('[name=description]').value;
+
+  document.getElementById("p-footer").textContent =
+    document.querySelector('[name=footer]').value;
+
+  const color = document.querySelector('[name=color]').value;
+
+  if (/^#[0-9a-fA-F]{{6}}$/.test(color)) {{
+    document.getElementById("preview").style.borderColor = color;
+  }}
+
+  const url = document.querySelector('[name=image_url]').value;
+  const image = document.getElementById("p-image");
+
+  if (url) {{
+    image.src = url;
+    image.style.display = "block";
+  }} else {{
+    image.style.display = "none";
+  }}
+}}
+
+document.querySelectorAll("input, textarea").forEach(function(element) {{
+  element.addEventListener("input", updatePreview);
+}});
+
+updatePreview();
+</script>
     """
 
 
