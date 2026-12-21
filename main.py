@@ -44,6 +44,10 @@ REDIRECT_URI = os.getenv(
     PUBLIC_URL + "/callback"
 )
 
+INSTALL_REDIRECT_URI = (
+    PUBLIC_URL + "/install-callback"
+)
+
 PORT = int(os.getenv("PORT", "8080"))
 
 ALLOWED_GUILDS = {
