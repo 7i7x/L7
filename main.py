@@ -3317,20 +3317,86 @@ async def on_app_command_error(
 @app.route("/install")
 def install():
     if not CLIENT_ID:
-        return "DISCORD_CLIENT_ID غير مضبوط في إعدادات FadeHost", 500
+        return "DISCORD_CLIENT_ID غير مضبوط", 500
+
+    state = secrets.token_urlsafe(32)
+    session["install_oauth_state"] = state
 
     params = {
         "client_id": CLIENT_ID,
-        "scope": "bot applications.commands",
-        "permissions": "0"
+        "scope": "bot applications.commands identify guilds",
+        "response_type": "code",
+        "redirect_uri": INSTALL_REDIRECT_URI,
+        "permissions": "0",
+        "integration_type": "0",
+        "state": state
     }
 
-    invite_url = (
-        "https://discord.com/oauth2/authorize?"
-        + urlencode(params)
-    )
+    return redirect(OAUTH_URL + "?" + urlencode(params))
 
-    return redirect(invite_url)
+
+@app.route("/install-callback")
+def install_callback():
+    code = request.args.get("code")
+    state = request.args.get("state")
+    guild_id = request.args.get("guild_id")
+    issuer = request.args.get("iss")
+
+    expected_state = session.pop("install_oauth_state", None)
+
+    if not expected_state or not hmac.compare_digest(
+        expected_state, state or ""
+    ):
+        abort(400, "Invalid OAuth state")
+
+    if issuer and issuer != "https://discord.com":
+        abort(400, "Invalid OAuth issuer")
+
+    if not code:
+        flash("لم يكتمل تثبيت البوت")
+        return redirect(url_for("home"))
+
+    try:
+        response = requests.post(
+            TOKEN_URL,
+            data={
+                "client_id": CLIENT_ID,
+                "client_secret": CLIENT_SECRET,
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": INSTALL_REDIRECT_URI
+            },
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded"
+            },
+            timeout=15
+        )
+
+        if response.status_code != 200:
+            flash("فشل تأكيد تثبيت البوت")
+            return redirect(url_for("home"))
+
+        data = response.json()
+        session["access_token"] = data["access_token"]
+        session["refresh_token"] = data.get("refresh_token")
+
+        user_response = discord_get("/users/@me")
+
+        if user_response.status_code != 200:
+            flash("تعذر قراءة حساب Discord")
+            return redirect(url_for("home"))
+
+        session["user"] = user_response.json()
+        session.permanent = True
+
+        if guild_id and guild_id.isdigit():
+            return redirect(f"/select-guild/{guild_id}")
+
+        return redirect(url_for("home"))
+
+    except Exception:
+        flash("حدث خطأ أثناء استقبال نتيجة التثبيت")
+        return redirect(url_for("home"))
 
 # =========================================================
 # UPLOAD ROUTE
