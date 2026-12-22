@@ -2,3 +2,4 @@ discord.py>=2.4,<3.0
 Flask>=3.0
 requests>=2.31
 Werkzeug>=3.0
+Pillow
